@@ -14,13 +14,16 @@ defmodule Sfumato.TUI.App do
   # Alias renommé pour ne pas masquer le module List d'Elixir.
   alias ExRatatui.Widgets.List, as: ListWidget
   alias Sfumato.Scanner
-
-  @username ~r/^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,38})$/
+  alias Sfumato.TUI.WinConsole
 
   # -- cycle de vie -------------------------------------------------------
 
   @impl true
   def mount(_opts) do
+    # Le terminal est déjà initialisé ici, mais la boucle d'événements pas
+    # encore : on corrige la console Windows juste après, via handle_info.
+    send(self(), :fix_console)
+
     {:ok,
      %{
        screen: :home,
@@ -51,10 +54,19 @@ defmodule Sfumato.TUI.App do
 
   @impl true
   def handle_event(%Event.Key{kind: "press"} = key, state) do
+    key = normalize_key(key)
     if quit_combo?(key), do: {:stop, state}, else: on_key(state.screen, key, state)
   end
 
+  # Windows envoie aussi les "release" : on les ignore, comme le reste.
   def handle_event(_event, state), do: {:noreply, state}
+
+  # Garde-fou : si la console reste en mode VT malgré WinConsole,
+  # Backspace arrive en DEL/BS brut au lieu de "backspace".
+  defp normalize_key(%Event.Key{code: code} = key) when code in ["\d", "\b"],
+    do: %{key | code: "backspace"}
+
+  defp normalize_key(key), do: key
 
   defp quit_combo?(%Event.Key{code: "c", modifiers: mods}), do: "ctrl" in List.wrap(mods)
   defp quit_combo?(_), do: false
@@ -91,6 +103,11 @@ defmodule Sfumato.TUI.App do
   # -- messages asynchrones ----------------------------------------------
 
   @impl true
+  def handle_info(:fix_console, state) do
+    _ = WinConsole.disable_vt_input()
+    {:noreply, state}
+  end
+
   def handle_info({:scan_done, user, {:ok, findings}}, %{screen: :scanning, user: user} = state) do
     {:noreply, %{state | screen: :results, findings: findings, selected: 0}}
   end
@@ -113,7 +130,7 @@ defmodule Sfumato.TUI.App do
       user == "" ->
         {:noreply, state}
 
-      not Regex.match?(@username, user) ->
+      not valid_username?(user) ->
         {:noreply, %{state | error: "Pseudo GitHub invalide."}}
 
       true ->
@@ -123,6 +140,7 @@ defmodule Sfumato.TUI.App do
     end
   end
 
+  defp valid_username?(user), do: Regex.match?(~r/^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,38})$/, user)
   defp format_error(:not_found), do: "Utilisateur introuvable."
   defp format_error(:rate_limited), do: "Limite de l'API atteinte. Définis GITHUB_TOKEN."
   defp format_error(other), do: "Erreur : #{inspect(other)}"
