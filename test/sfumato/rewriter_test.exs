@@ -5,18 +5,34 @@ defmodule Sfumato.RewriterTest do
 
   @noreply "1+moi@users.noreply.github.com"
 
-  describe "glob/1" do
-    test "rend chaque lettre insensible à la casse et garde le reste littéral" do
-      assert Rewriter.glob("Moi+1@x.fr") == "[mM][oO][iI]+1@[xX].[fF][rR]"
+  describe "rewrite_stream/3" do
+    test "remplace les emails des en-têtes, casse ignorée, sans toucher aux messages" do
+      message = "fix\nauthor X <moi@example.com> 1 +0000\n"
+
+      stream =
+        "commit refs/heads/main\nmark :1\n" <>
+          "author Moi <Moi@Example.com> 1700000000 +0100\n" <>
+          "committer CI <ci@ex.org> 1700000000 +0100\n" <>
+          "data #{byte_size(message)}\n#{message}\n" <>
+          "tag v1\nfrom :1\ntagger Moi <moi@example.com> 1700000000 +0100\ndata 0\n\ndone\n"
+
+      {out, n} = Rewriter.rewrite_stream(stream, ["moi@example.com"], @noreply)
+      out = IO.iodata_to_binary(out)
+
+      assert n == 2
+      assert out =~ "author Moi <#{@noreply}> 1700000000 +0100\n"
+      assert out =~ "committer CI <ci@ex.org> 1700000000 +0100\n"
+      assert out =~ "tagger Moi <#{@noreply}> 1700000000 +0100\n"
+      # La ligne « author » dans le message est du contenu : intacte.
+      assert out =~ message
+      assert byte_size(out) == byte_size(stream) + 2 * (byte_size(@noreply) - 15)
     end
 
-    test "échappe les caractères spéciaux du shell" do
-      assert Rewriter.glob("a*b") == "[aA]\\*[bB]"
+    test "rien à changer" do
+      stream = "commit refs/heads/main\nauthor A <a@b.c> 1 +0000\ndata 0\n\n"
+      assert {out, 0} = Rewriter.rewrite_stream(stream, ["moi@example.com"], @noreply)
+      assert IO.iodata_to_binary(out) == stream
     end
-  end
-
-  test "backup_name/1" do
-    assert Rewriter.backup_name("moi/projet") == "moi__projet.git"
   end
 
   describe "run/4 sur de vrais dépôts git" do
@@ -29,6 +45,8 @@ defmodule Sfumato.RewriterTest do
       remote = Path.join(root, "remote.git")
       git!(["init", "-q", "-b", "main", src])
 
+      File.write!(Path.join(src, "a.txt"), "contenu\n")
+      git!(["add", "a.txt"], src)
       commit!(src, "Moi@Example.com", "c1 moi")
       commit!(src, "autre@ex.org", "c2 autre")
       commit!(src, "moi@example.com", "c3 moi par la CI", committer: "ci@ex.org")
@@ -38,6 +56,7 @@ defmodule Sfumato.RewriterTest do
         src
       )
 
+      git!(["tag", "leger"], src)
       git!(["checkout", "-q", "-b", "dev"], src)
       commit!(src, "moi@example.com", "c4 dev")
       git!(["clone", "-q", "--bare", src, remote])
@@ -67,7 +86,11 @@ defmodule Sfumato.RewriterTest do
       assert log =~ "#{@noreply}|#{@noreply}|c4 dev"
       refute String.downcase(log) =~ "moi@example.com"
 
+      # Tags réécrits (annoté et léger), fichiers conservés.
       assert git!(["cat-file", "-t", "v1"], ctx.remote) |> String.trim() == "tag"
+      assert git!(["cat-file", "tag", "v1"], ctx.remote) =~ "tagger Moi <#{@noreply}>"
+      assert git!(["log", "-1", "--format=%ae", "leger"], ctx.remote) =~ @noreply
+      assert git!(["show", "main:a.txt"], ctx.remote) == "contenu\n"
 
       # La sauvegarde garde l'historique d'origine.
       backup = Path.join([ctx.root, "backups", "moi__projet.git"])
@@ -94,7 +117,6 @@ defmodule Sfumato.RewriterTest do
                )
     end
   end
-
   defp commit!(dir, author, message, opts \\ []) do
     committer = Keyword.get(opts, :committer, author)
 

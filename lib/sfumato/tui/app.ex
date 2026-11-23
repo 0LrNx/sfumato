@@ -15,9 +15,9 @@ defmodule Sfumato.TUI.App do
   alias ExRatatui.Widgets.{Block, Paragraph, TextInput}
   # Alias renommé pour ne pas masquer le module List d'Elixir.
   alias ExRatatui.Widgets.List, as: ListWidget
-  alias Sfumato.{Remediation, Rewriter, Scanner}
+  alias Sfumato.{Backups, Remediation, Rewriter, Scanner}
   alias Sfumato.GitHub.Client
-  alias Sfumato.TUI.WinConsole
+  alias Sfumato.TUI.{GhLogin, WinConsole}
 
   @highlight %Style{fg: :black, bg: :yellow, modifiers: [:bold]}
   @dim %Style{fg: :dark_gray}
@@ -48,6 +48,13 @@ defmodule Sfumato.TUI.App do
        notice: nil,
        # Correction automatique en cours de préparation ou d'exécution.
        fix: nil,
+       # Ce que le dernier scan a vérifié (écran Couverture).
+       coverage: [],
+       # Connexion GitHub : :unknown (vérification en cours), nil (aucun
+       # jeton) ou %{source: :gh | :env, login: login | nil}.
+       auth: :unknown,
+       # gh auth login en cours : %{port, output, code, url}.
+       login: nil,
        error: nil
      }}
   end
@@ -74,9 +81,11 @@ defmodule Sfumato.TUI.App do
     state = %{state | notice: nil}
 
     cond do
-      # Quitter en plein push forcé laisserait un dépôt à moitié traité.
-      fixing?(state) -> {:noreply, state}
-      quit_combo?(key) -> {:stop, state}
+      # Quitter en plein push forcé laisserait un dépôt à moitié traité :
+      # pendant la correction, seul Esc (arrêt propre) est accepté.
+      fixing?(state) and quit_combo?(key) -> {:noreply, state}
+      # Arrête gh avant de quitter, sinon il attendrait 15 min en fond.
+      quit_combo?(key) -> {:stop, cancel_login(state)}
       true -> on_key(state.screen, key, state)
     end
   end
@@ -97,14 +106,65 @@ defmodule Sfumato.TUI.App do
   defp fixing?(%{fix: %{running: true}}), do: true
   defp fixing?(_), do: false
 
+  defp type(state, code) do
+    :ok = ExRatatui.text_input_handle_key(state.input, code)
+    state
+  end
+
+  # -- connexion GitHub (gh) ----------------------------------------------
+
+  defp start_login(state) do
+    case GhLogin.start() do
+      {:ok, port} ->
+        %{state | screen: :login, login: %{port: port, output: "", code: nil, url: nil}}
+
+      {:error, :gh_missing} ->
+        %{
+          state
+          | notice:
+              {:error,
+               "CLI GitHub introuvable : winget install GitHub.cli (ou définis GITHUB_TOKEN)."}
+        }
+    end
+  end
+
+  defp cancel_login(%{login: %{port: port}} = state) do
+    GhLogin.stop(port)
+    %{state | screen: :home, login: nil}
+  end
+
+  defp cancel_login(state), do: %{state | screen: :home, login: nil}
+
+  # Vérifie la connexion hors du processus TUI (appel à gh et à l'API).
+  defp check_auth do
+    parent = self()
+
+    Task.start(fn ->
+      source = Client.token_source()
+      login = if source, do: Client.authenticated_login()
+      send(parent, {:auth_status, source && %{source: source, login: login}})
+    end)
+  end
+
   # Accueil
+  # Tab : touche que VS Code et les terminaux laissent passer (contrairement
+  # à Ctrl+G, intercepté par VS Code), et inutile dans la saisie du pseudo.
+  defp on_key(:home, %Event.Key{code: "tab"}, state), do: {:noreply, start_login(state)}
+
   defp on_key(:home, %Event.Key{code: "esc"}, state), do: {:stop, state}
   defp on_key(:home, %Event.Key{code: "enter"}, state), do: start_scan(state)
 
-  defp on_key(:home, %Event.Key{code: code}, state) do
-    :ok = ExRatatui.text_input_handle_key(state.input, code)
+  defp on_key(:home, %Event.Key{code: code}, state), do: {:noreply, type(state, code)}
+
+  # Connexion GitHub en cours : Esc annule, o rouvre le navigateur.
+  defp on_key(:login, %Event.Key{code: "esc"}, state), do: {:noreply, cancel_login(state)}
+
+  defp on_key(:login, %Event.Key{code: "o"}, %{login: %{url: url}} = state) when is_binary(url) do
+    open_url(url)
     {:noreply, state}
   end
+
+  defp on_key(:login, _key, state), do: {:noreply, state}
 
   # Scan en cours : Esc annule (le résultat tardif sera ignoré)
   defp on_key(:scanning, %Event.Key{code: "esc"}, state),
@@ -112,10 +172,37 @@ defmodule Sfumato.TUI.App do
 
   defp on_key(:scanning, _key, state), do: {:noreply, state}
 
+  # Choix des dépôts à corriger : tous cochés au départ.
+  defp on_key(:fix_select, %Event.Key{code: "esc"}, state),
+    do: {:noreply, %{state | screen: :results, fix: nil}}
+
+  defp on_key(:fix_select, %Event.Key{code: code}, %{fix: fix} = state)
+       when code in ["up", "k", "down", "j"] do
+    delta = if code in ["up", "k"], do: -1, else: 1
+    cursor = (fix.cursor + delta) |> min(length(fix.all_repos) - 1) |> max(0)
+    {:noreply, %{state | fix: %{fix | cursor: cursor}}}
+  end
+
+  defp on_key(:fix_select, %Event.Key{code: " "}, %{fix: fix} = state) do
+    repo = Enum.at(fix.all_repos, fix.cursor)
+    {:noreply, %{state | fix: %{fix | chosen: toggle(fix.chosen, repo)}}}
+  end
+
+  defp on_key(:fix_select, %Event.Key{code: "a"}, %{fix: fix} = state) do
+    chosen =
+      if MapSet.size(fix.chosen) == length(fix.all_repos),
+        do: MapSet.new(),
+        else: MapSet.new(fix.all_repos)
+
+    {:noreply, %{state | fix: %{fix | chosen: chosen}}}
+  end
+
+  defp on_key(:fix_select, %Event.Key{code: "enter"}, state), do: {:noreply, select_repos(state)}
+
   # Confirmation de la correction : saisie du pseudo (avant les touches
   # communes, sinon q/j/k/m ne pourraient pas être tapés).
   defp on_key(:fix_confirm, %Event.Key{code: "esc"}, state),
-    do: {:noreply, %{state | screen: :results, fix: nil}}
+    do: {:noreply, %{state | screen: :fix_select}}
 
   defp on_key(:fix_confirm, %Event.Key{code: "enter"}, state), do: {:noreply, confirm_fix(state)}
 
@@ -124,7 +211,15 @@ defmodule Sfumato.TUI.App do
     {:noreply, state}
   end
 
-  # Correction terminée (pendant l'exécution, handle_event ignore tout).
+  # Correction en cours : Esc demande l'arrêt après le dépôt en cours.
+  defp on_key(:fixing, %Event.Key{code: "esc"}, %{fix: %{running: true} = fix} = state) do
+    send(fix.task, :stop)
+    {:noreply, %{state | fix: %{fix | stopping: true}}}
+  end
+
+  defp on_key(:fixing, _key, %{fix: %{running: true}} = state), do: {:noreply, state}
+
+  # Correction terminée
   defp on_key(:fixing, %Event.Key{code: "esc"}, state),
     do: {:noreply, %{state | screen: :results}}
 
@@ -149,6 +244,13 @@ defmodule Sfumato.TUI.App do
 
   # Résultats -> dépôts de la fuite sélectionnée
   defp on_key(:results, %Event.Key{code: "esc"}, state), do: {:noreply, %{state | screen: :home}}
+
+  # Couverture du scan
+  defp on_key(:results, %Event.Key{code: "v"}, state),
+    do: {:noreply, %{state | screen: :coverage}}
+
+  defp on_key(:coverage, %Event.Key{code: "esc"}, state),
+    do: {:noreply, %{state | screen: :results}}
 
   defp on_key(:results, %Event.Key{code: "enter"}, state) do
     case repo_groups(state) do
@@ -243,21 +345,58 @@ defmodule Sfumato.TUI.App do
       plan ->
         fix = %{
           plan: plan,
+          all_repos: plan.repos,
+          chosen: MapSet.new(plan.repos),
+          cursor: 0,
+          counts: commit_counts(state.findings, plan),
           login: login,
           noreply: Remediation.noreply_email(id, login),
           # Créé ici (événement), jamais dans render/2.
           confirm: ExRatatui.text_input_new(),
           backup_root: nil,
-          status: Map.new(plan.repos, &{&1, :pending}),
+          status: %{},
           running: false
         }
 
-        %{state | screen: :fix_confirm, fix: fix}
+        %{state | screen: :fix_select, fix: fix}
     end
   end
 
   defp open_fix(state),
     do: %{state | notice: {:error, "Profil GitHub inconnu : relance un scan."}}
+
+  defp toggle(set, item),
+    do: if(MapSet.member?(set, item), do: MapSet.delete(set, item), else: MapSet.put(set, item))
+
+  # Nombre de commits à réécrire par dépôt (emails du plan, historique).
+  defp commit_counts(findings, plan) do
+    for f <- findings,
+        f.check == :emails and f.subject in plan.emails,
+        occ <- f.occurrences,
+        Map.get(occ, :location, :history) == :history,
+        occ.repo in plan.repos,
+        uniq: true do
+      {occ.repo, occ.sha}
+    end
+    |> Enum.frequencies_by(&elem(&1, 0))
+  end
+
+  # Ne garde que les dépôts cochés, dans l'ordre de la liste.
+  defp select_repos(%{fix: fix} = state) do
+    case Enum.filter(fix.all_repos, &MapSet.member?(fix.chosen, &1)) do
+      [] ->
+        %{state | notice: {:error, "Aucun dépôt sélectionné (Espace pour cocher)."}}
+
+      repos ->
+        fix = %{
+          fix
+          | plan: %{fix.plan | repos: repos},
+            status: Map.new(repos, &{&1, :pending})
+        }
+
+        %{state | screen: :fix_confirm, fix: fix}
+    end
+  end
 
   defp confirm_fix(%{fix: fix} = state) do
     typed = fix.confirm |> ExRatatui.text_input_get_value() |> String.trim()
@@ -270,30 +409,86 @@ defmodule Sfumato.TUI.App do
   end
 
   defp start_fix(%{fix: fix} = state) do
-    stamp = Calendar.strftime(DateTime.utc_now(), "%Y%m%d-%H%M%S")
-    backup_root = Path.expand(Path.join("sfumato-backups", stamp))
+    %{emails: emails, repos: repos} = fix.plan
+    noreply = fix.noreply
+
+    # Le manifeste permet aux scans suivants de rechercher ces anciens emails
+    # et de vérifier si les anciens commits sont encore servis.
+    case Backups.create(fix.login, emails, noreply, repos) do
+      {:ok, backup_root} ->
+        run_fix(state, backup_root)
+
+      {:error, reason} ->
+        %{
+          state
+          | notice: {:error, "Sauvegarde impossible (#{inspect(reason)}) : rien n'a été modifié."}
+        }
+    end
+  end
+
+  defp run_fix(%{fix: fix} = state, backup_root) do
     %{emails: emails, repos: repos} = fix.plan
     noreply = fix.noreply
     parent = self()
 
     # Un dépôt à la fois : les erreurs restent lisibles et GitHub n'est pas
     # sollicité en parallèle.
-    {:ok, _} =
+    {:ok, task} =
       Task.start(fn ->
-        for repo <- repos do
-          notify = &send(parent, {:fix_progress, repo, {:running, &1}})
-
-          result =
+        try do
+          fix_repos(repos, parent, fn repo, notify ->
             Rewriter.run(repo, emails, noreply, backup_root: backup_root, notify: notify)
-
-          send(parent, {:fix_progress, repo, result})
+          end)
+        after
+          # Quoi qu'il arrive, l'écran sort de « en cours ».
+          send(parent, :fix_done)
         end
-
-        send(parent, :fix_done)
       end)
 
-    %{state | screen: :fixing, fix: %{fix | backup_root: backup_root, running: true}}
+    schedule_tick()
+    now = System.monotonic_time(:millisecond)
+
+    fix =
+      Map.merge(fix, %{
+        backup_root: backup_root,
+        running: true,
+        task: task,
+        stopping: false,
+        started_at: now,
+        step_started_at: now,
+        now: now
+      })
+
+    %{state | screen: :fixing, fix: fix}
   end
+
+  # Traite les dépôts un par un. Une erreur sur un dépôt n'arrête pas les
+  # suivants ; un message :stop arrête la boucle entre deux dépôts (jamais en
+  # plein push).
+  defp fix_repos([], _parent, _rewrite), do: :ok
+
+  defp fix_repos([repo | rest] = repos, parent, rewrite) do
+    receive do
+      :stop ->
+        Enum.each(repos, &send(parent, {:fix_progress, &1, :skipped}))
+    after
+      0 ->
+        notify = &send(parent, {:fix_progress, repo, {:running, &1}})
+
+        result =
+          try do
+            rewrite.(repo, notify)
+          rescue
+            e -> {:error, :crash, Exception.message(e)}
+          end
+
+        send(parent, {:fix_progress, repo, result})
+        fix_repos(rest, parent, rewrite)
+    end
+  end
+
+  # Rafraîchit l'écran chaque seconde pendant la correction (chronomètre).
+  defp schedule_tick, do: Process.send_after(self(), :fix_tick, 1_000)
 
   defp open_url(url) do
     {cmd, args} =
@@ -312,25 +507,85 @@ defmodule Sfumato.TUI.App do
   @impl true
   def handle_info(:fix_console, state) do
     _ = WinConsole.disable_vt_input()
+    check_auth()
     {:noreply, state}
   end
 
+  def handle_info({:auth_status, auth}, state) do
+    # Pré-remplit la cible avec le compte connecté, si rien n'est saisi.
+    with %{login: login} when is_binary(login) <- auth,
+         "" <- ExRatatui.text_input_get_value(state.input) do
+      ExRatatui.text_input_insert_str(state.input, login)
+    end
+
+    {:noreply, %{state | auth: auth}}
+  end
+
+  # Sortie de gh auth login : code à usage unique et adresse de validation.
+  def handle_info({port, {:data, data}}, %{login: %{port: port} = login} = state) do
+    output = login.output <> data
+    %{code: code, url: url} = GhLogin.parse(output)
+
+    # Ouvre le navigateur dès que l'adresse et le code sont connus.
+    if url && code && is_nil(login.url), do: open_url(url)
+
+    {:noreply, %{state | login: %{login | output: output, code: code, url: url}}}
+  end
+
+  def handle_info({port, {:exit_status, status}}, %{login: %{port: port} = login} = state) do
+    if status == 0 do
+      Client.reset()
+      check_auth()
+      {:noreply, %{state | screen: :home, login: nil, notice: {:ok, "Connecté à GitHub."}}}
+    else
+      reason = login.output |> String.split("\n", trim: true) |> List.last("code #{status}")
+
+      {:noreply,
+       %{state | screen: :home, login: nil, notice: {:error, "Connexion échouée : #{reason}"}}}
+    end
+  end
+
   def handle_info(
-        {:scan_done, user, {:ok, findings, profile}},
+        {:scan_done, user, {:ok, findings, coverage, profile}},
         %{screen: :scanning, user: user} = state
       ) do
-    {:noreply, %{state | screen: :results, findings: findings, profile: profile, selected: 0}}
+    {:noreply,
+     %{
+       state
+       | screen: :results,
+         findings: findings,
+         coverage: coverage,
+         profile: profile,
+         selected: 0
+     }}
   end
 
   def handle_info({:scan_done, user, {:error, reason}}, %{screen: :scanning, user: user} = state) do
     {:noreply, %{state | screen: :home, error: format_error(reason)}}
   end
 
-  def handle_info({:fix_progress, repo, status}, %{fix: %{} = fix} = state),
-    do: {:noreply, %{state | fix: %{fix | status: Map.put(fix.status, repo, status)}}}
+  def handle_info({:fix_progress, repo, status}, %{fix: %{} = fix} = state) do
+    now = System.monotonic_time(:millisecond)
+
+    fix = %{
+      fix
+      | status: Map.put(fix.status, repo, status),
+        step_started_at: now,
+        now: now
+    }
+
+    {:noreply, %{state | fix: fix}}
+  end
 
   def handle_info(:fix_done, %{fix: %{} = fix} = state),
-    do: {:noreply, %{state | fix: %{fix | running: false}}}
+    do:
+      {:noreply,
+       %{state | fix: %{fix | running: false, now: System.monotonic_time(:millisecond)}}}
+
+  def handle_info(:fix_tick, %{fix: %{running: true} = fix} = state) do
+    schedule_tick()
+    {:noreply, %{state | fix: %{fix | now: System.monotonic_time(:millisecond)}}}
+  end
 
   # Messages périmés (scan annulé) ou inconnus
   def handle_info(_msg, state), do: {:noreply, state}
@@ -359,20 +614,25 @@ defmodule Sfumato.TUI.App do
   # Le profil (id, login exact) sert à construire l'adresse noreply.
   defp scan(user) do
     with {:ok, profile} <- Client.get("/users/#{user}"),
-         {:ok, findings} <- Scanner.run(user) do
-      {:ok, findings, profile}
+         {:ok, findings, coverage} <- Scanner.run(profile["login"]) do
+      {:ok, findings, coverage, profile}
     end
   end
 
   defp valid_username?(user), do: Regex.match?(~r/^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,38})$/, user)
   defp format_error(:not_found), do: "Utilisateur introuvable."
-  defp format_error(:rate_limited), do: "Limite de l'API atteinte. Définis GITHUB_TOKEN."
-  defp format_error(other), do: "Erreur : #{inspect(other)}"
+
+  defp format_error({:rate_limited, _} = reason),
+    do:
+      "#{String.capitalize(Client.describe_error(reason))}. Connecte-toi (Tab) pour une limite plus haute."
+
+  defp format_error(other), do: "Erreur : #{Client.describe_error(other)}"
 
   # -- vues ---------------------------------------------------------------
 
   defp body_widgets(%{screen: :home} = state, body) do
-    [input_rect, status_rect] = Layout.split(body, :vertical, [{:length, 3}, {:min, 0}])
+    [input_rect, auth_rect, status_rect] =
+      Layout.split(body, :vertical, [{:length, 3}, {:length, 4}, {:min, 0}])
 
     status =
       case state.error do
@@ -389,14 +649,48 @@ defmodule Sfumato.TUI.App do
          placeholder: "Pseudo GitHub…",
          block: block(" Cible ", :yellow)
        }, input_rect},
+      {auth_widget(state.auth), auth_rect},
       {status, status_rect}
     ]
   end
 
+  defp body_widgets(%{screen: :login, login: login}, body) do
+    code = login.code || "…"
+
+    text = """
+
+      1. Ton navigateur s'ouvre sur #{login.url || "https://github.com/login/device"}
+         (sinon : touche o, ou ouvre ce lien toi-même).
+
+      2. Saisis ce code (déjà copié dans le presse-papiers) :
+
+             #{code}
+
+      3. Autorise « GitHub CLI », puis reviens ici : sfumato continue tout seul.
+
+      En attente de la validation dans le navigateur…
+
+      Le jeton est conservé par gh (gestionnaire d'identifiants de Windows)
+      et servira aussi à la CLI gh. Pour le retirer : gh auth logout.
+    """
+
+    [{%Paragraph{text: text, block: block(" Connexion à GitHub ", :cyan)}, body}]
+  end
+
   defp body_widgets(%{screen: :scanning} = state, body) do
+    token =
+      if Client.authenticated?(),
+        do: "",
+        else:
+          "\n\n  Aucun jeton GitHub (gh auth login ou GITHUB_TOKEN) : l'API limite à\n" <>
+            "  60 requêtes/heure, le scan sera probablement incomplet."
+
     [
       {%Paragraph{
-         text: "\n  Scan de @#{state.user} en cours…",
+         text:
+           "\n  Scan de @#{state.user} en cours…\n\n" <>
+             "  Historique complet de tes dépôts, wikis et gists, recherche sur tout\n" <>
+             "  GitHub, compte et anciens commits : compter quelques minutes." <> token,
          style: %Style{fg: :yellow},
          block: block(" Scan ", :dark_gray)
        }, body}
@@ -406,9 +700,23 @@ defmodule Sfumato.TUI.App do
   defp body_widgets(%{screen: :results, findings: []} = state, body) do
     [
       {%Paragraph{
-         text: "\n  Aucune fuite détectée pour @#{state.user}.",
-         style: %Style{fg: :green, modifiers: [:bold]},
+         text:
+           "\n  Aucune fuite détectée pour @#{state.user}.\n\n" <>
+             "  Toutes les vérifications sont allées au bout. Ce qui a été vérifié :\n\n" <>
+             coverage_text(state.coverage),
+         wrap: true,
+         style: %Style{fg: :green},
          block: block(" Résultats ", :green)
+       }, body}
+    ]
+  end
+
+  defp body_widgets(%{screen: :coverage} = state, body) do
+    [
+      {%Paragraph{
+         text: "\n" <> coverage_text(state.coverage) <> "\n\n" <> coverage_limits(),
+         wrap: true,
+         block: block(" Couverture du scan ", :cyan)
        }, body}
     ]
   end
@@ -426,6 +734,29 @@ defmodule Sfumato.TUI.App do
       ),
       detail(finding_text(finding))
     )
+  end
+
+  # Correction automatique : choix des dépôts
+  defp body_widgets(%{screen: :fix_select, fix: fix}, body) do
+    total = length(fix.all_repos)
+    count = MapSet.size(fix.chosen)
+
+    items =
+      Enum.map(fix.all_repos, fn repo ->
+        box = if MapSet.member?(fix.chosen, repo), do: "[x]", else: "[ ]"
+        n = Map.get(fix.counts, repo, 0)
+        "#{box} #{repo} (#{n} commit#{if n > 1, do: "s"})"
+      end)
+
+    [
+      {%ListWidget{
+         items: items,
+         selected: fix.cursor,
+         highlight_style: %Style{modifiers: [:bold, :reversed]},
+         scroll_padding: 2,
+         block: block(" Dépôts à corriger : #{count}/#{total} sélectionné(s) ", :red)
+       }, body}
+    ]
   end
 
   # Correction automatique : confirmation
@@ -464,23 +795,29 @@ defmodule Sfumato.TUI.App do
 
   # Correction automatique : progression
   defp body_widgets(%{screen: :fixing, fix: fix}, body) do
-    lines = Enum.map_join(fix.plan.repos, "\n", &fix_line(&1, fix.status[&1]))
+    [summary_rect, list_rect] = Layout.split(body, :vertical, [{:length, 5}, {:min, 0}])
+    repos = fix.plan.repos
+    color = if fix.running, do: :yellow, else: :green
 
-    summary =
-      if fix.running do
-        "\n\n  En cours… ne ferme pas le terminal."
-      else
-        "\n\n  Terminé. Sauvegardes : #{fix.backup_root}\n" <>
-          "  Relance un scan pour vérifier (l'API GitHub peut mettre un peu de\n" <>
-          "  temps à refléter les nouveaux commits)."
-      end
+    # La liste suit le dépôt en cours : sur un petit terminal, il resterait
+    # sinon hors de l'écran et la correction aurait l'air figée.
+    # Une fois terminé, elle montre le premier échec s'il y en a un.
+    current =
+      Enum.find_index(repos, &match?({:running, _}, fix.status[&1])) ||
+        Enum.find_index(repos, &(fix.status[&1] == :pending)) ||
+        Enum.find_index(repos, &match?({:error, _, _}, fix.status[&1])) ||
+        0
 
     [
-      {%Paragraph{
-         text: "\n" <> lines <> summary,
-         wrap: true,
-         block: block(" Correction automatique ", if(fix.running, do: :yellow, else: :green))
-       }, body}
+      {%Paragraph{text: fix_summary(fix), wrap: true, block: block(" Correction ", color)},
+       summary_rect},
+      {%ListWidget{
+         items: Enum.map(repos, &fix_line(&1, fix.status[&1])),
+         selected: current,
+         highlight_style: %Style{modifiers: [:bold]},
+         scroll_padding: 2,
+         block: block(" Dépôts ", :dark_gray)
+       }, list_rect}
     ]
   end
 
@@ -498,7 +835,7 @@ defmodule Sfumato.TUI.App do
       ),
       detail(
         Enum.map_join(occs, "\n", &("  " <> commit_line(&1))) <>
-          "\n\n" <> remediation_text(state, repo),
+          "\n\n" <> remediation_text(state, repo, occs),
         " Commits "
       )
     )
@@ -562,7 +899,25 @@ defmodule Sfumato.TUI.App do
     """
   end
 
-  defp commit_line(c), do: "#{short_sha(c.sha)}  #{short_date(c.date)}  #{c.message}"
+  defp commit_line(c),
+    do: "#{short_sha(c.sha)}  #{short_date(c.date)}  #{location_tag(c)}#{c.message}"
+
+  defp location_tag(%{location: :pull_request}), do: "[PR] "
+  defp location_tag(%{location: :stale}), do: "[ancien] "
+  defp location_tag(_), do: ""
+
+  defp coverage_text([]), do: "  (aucune information de couverture)"
+  defp coverage_text(notes), do: Enum.map_join(notes, "\n", &"  ✓ #{&1}")
+
+  defp coverage_limits do
+    """
+      Hors de portée de sfumato :
+      - les dépôts privés d'autres personnes, et les forks ou clones déjà faits ;
+      - les archives publiques (GH Archive, Software Heritage) déjà constituées ;
+      - la recherche GitHub ne couvre que les branches par défaut, avec un
+        index parfois en retard sur les dernières réécritures.\
+    """
+  end
 
   defp short_sha(sha), do: String.slice(sha, 0, 7)
   defp short_date(nil), do: "          "
@@ -572,6 +927,60 @@ defmodule Sfumato.TUI.App do
   defp roles_label([:author]), do: "auteur"
   defp roles_label([:committer]), do: "committer"
 
+  defp fix_summary(fix) do
+    statuses = Enum.map(fix.plan.repos, &fix.status[&1])
+    total = length(statuses)
+
+    done =
+      Enum.count(statuses, &match?({tag, _} when tag in [:ok], &1)) +
+        Enum.count(statuses, &match?({:error, _, _}, &1))
+
+    count = fn pred -> Enum.count(statuses, pred) end
+
+    tally =
+      "#{count.(&(&1 == {:ok, :rewritten}))} réécrit(s) · " <>
+        "#{count.(&(&1 == {:ok, :unchanged}))} inchangé(s) · " <>
+        "#{count.(&match?({:error, _, _}, &1))} échec(s)" <>
+        case count.(&(&1 == :skipped)) do
+          0 -> ""
+          n -> " · #{n} non traité(s)"
+        end
+
+    elapsed = duration(fix.now - fix.started_at)
+
+    status =
+      cond do
+        not fix.running ->
+          "  Terminé en #{elapsed}. Sauvegardes : #{fix.backup_root}\n" <>
+            "  Relance un scan pour vérifier."
+
+        fix.stopping ->
+          "  Arrêt demandé : fin du dépôt en cours, puis arrêt (#{elapsed})."
+
+        true ->
+          {repo, step} =
+            Enum.find_value(fix.plan.repos, {"…", nil}, fn r ->
+              with {:running, step} <- fix.status[r], do: {r, step}, else: (_ -> nil)
+            end)
+
+          "  En cours : #{repo} (#{step_label(step)}, depuis #{duration(fix.now - fix.step_started_at)})" <>
+            " · total #{elapsed}\n  Ne ferme pas le terminal. Esc : arrêter après ce dépôt."
+      end
+
+    "  #{done}/#{total} dépôt(s) traité(s) : #{tally}\n" <> status
+  end
+
+  defp step_label(:backup), do: "sauvegarde"
+  defp step_label(:rewrite), do: "réécriture"
+  defp step_label(:push), do: "push forcé"
+  defp step_label(_), do: "démarrage"
+
+  defp duration(ms) do
+    s = div(max(ms, 0), 1000)
+    if s < 60, do: "#{s} s", else: "#{div(s, 60)} min #{rem(s, 60)} s"
+  end
+
+  defp fix_line(repo, :skipped), do: "  -  #{repo}  non traité (arrêt demandé)"
   defp fix_line(repo, :pending), do: "  ·  #{repo}  en attente"
   defp fix_line(repo, {:running, :backup}), do: "  …  #{repo}  sauvegarde"
   defp fix_line(repo, {:running, :rewrite}), do: "  …  #{repo}  réécriture"
@@ -592,19 +1001,24 @@ defmodule Sfumato.TUI.App do
 
   defp ownership_tag(state, repo), do: if(owned?(state, repo), do: "[à toi]  ", else: "[externe]")
 
-  defp remediation_text(state, repo) do
-    if owned?(state, repo) do
-      commands =
-        Enum.map_join(Remediation.repo_commands(repo, mailmap_path(state)), "\n", &("    " <> &1))
+  defp remediation_text(state, repo, occs) do
+    locations = occs |> Enum.map(&Map.get(&1, :location, :history)) |> MapSet.new()
 
-      "  Correction (ton dépôt) : générer le mailmap avec m, puis\n" <>
-        "  dans un dossier de travail :\n\n#{commands}\n\n" <>
-        "  Les SHA changent : les autres clones devront re-cloner.\n" <>
-        "  Les anciens commits restent accessibles par SHA (et dans les PR)\n" <>
-        "  tant que le support GitHub ne les a pas purgés."
-    else
-      "  Dépôt externe : seul son mainteneur peut réécrire l'historique.\n" <>
-        "  Tu peux lui demander, mais un refus est courant (SHA cassés)."
+    cond do
+      not owned?(state, repo) ->
+        "  Dépôt externe : seul son mainteneur peut réécrire l'historique.\n" <>
+          "  Tu peux lui demander, mais un refus est courant (SHA cassés)."
+
+      MapSet.member?(locations, :history) ->
+        "  Correction : touche c (automatique, avec sauvegarde), ou m pour\n" <>
+          "  un mailmap à utiliser avec git filter-repo.\n" <>
+          "  Les commits marqués [PR] ou [ancien] ne sont pas réécrivables :\n" <>
+          "  seul le support GitHub peut les purger."
+
+      true ->
+        "  Commits marqués [PR] (refs/pull en lecture seule) ou [ancien]\n" <>
+          "  (remplacés mais encore servis par SHA) : seul le support GitHub\n" <>
+          "  peut les purger (formulaire « Remove sensitive data »)."
     end
   end
 
@@ -622,6 +1036,28 @@ defmodule Sfumato.TUI.App do
     }
   end
 
+  defp auth_widget(:unknown),
+    do: %Paragraph{text: "\n  GitHub : vérification de la connexion…", style: @dim}
+
+  defp auth_widget(nil) do
+    %Paragraph{
+      text:
+        "\n  GitHub : non connecté. Tab pour te connecter (recommandé : sans connexion,\n" <>
+          "  l'API limite à 60 requêtes/heure et le scan risque d'être incomplet).",
+      style: %Style{fg: :yellow}
+    }
+  end
+
+  defp auth_widget(%{source: source, login: login}) do
+    via = if source == :env, do: "GITHUB_TOKEN", else: "gh"
+    who = if login, do: "@#{login}", else: "jeton présent"
+
+    %Paragraph{
+      text: "\n  GitHub : connecté (#{who}, via #{via}).",
+      style: %Style{fg: :green}
+    }
+  end
+
   defp footer_widget(%{notice: {:ok, text}}),
     do: %Paragraph{text: "  " <> text, style: %Style{fg: :green, modifiers: [:bold]}}
 
@@ -630,12 +1066,15 @@ defmodule Sfumato.TUI.App do
 
   defp footer_widget(state), do: %Paragraph{text: "  " <> footer_text(state), style: @dim}
 
-  defp footer_text(%{screen: :home}), do: "Entrée scanner · Esc quitter"
+  defp footer_text(%{screen: :home}), do: "Entrée scanner · Tab connexion GitHub · Esc quitter"
+  defp footer_text(%{screen: :login}), do: "o rouvrir le navigateur · Esc annuler"
   defp footer_text(%{screen: :scanning}), do: "Esc annuler"
   defp footer_text(%{screen: :results, findings: []}), do: "Esc retour · q quitter"
 
   defp footer_text(%{screen: :results}),
-    do: "↑/↓ naviguer · Entrée dépôts · c corriger · m mailmap · Esc retour · q quitter"
+    do: "↑/↓ · Entrée dépôts · c corriger · m mailmap · v couverture · Esc retour · q quitter"
+
+  defp footer_text(%{screen: :coverage}), do: "Esc retour · q quitter"
 
   defp footer_text(%{screen: :repos}),
     do: "↑/↓ naviguer · Entrée commits · c corriger · m mailmap · Esc retour · q quitter"
@@ -643,8 +1082,18 @@ defmodule Sfumato.TUI.App do
   defp footer_text(%{screen: :commits}),
     do: "↑/↓ naviguer · o navigateur · c corriger · m mailmap · Esc retour · q quitter"
 
-  defp footer_text(%{screen: :fix_confirm}), do: "Entrée confirmer · Esc annuler"
-  defp footer_text(%{screen: :fixing, fix: %{running: true}}), do: "Correction en cours…"
+  defp footer_text(%{screen: :fix_select}),
+    do: "↑/↓ naviguer · Espace cocher · a tout (dé)cocher · Entrée continuer · Esc annuler"
+
+  defp footer_text(%{screen: :fix_confirm}),
+    do: "Entrée confirmer · Esc retour au choix des dépôts"
+
+  defp footer_text(%{screen: :fixing, fix: %{running: true, stopping: true}}),
+    do: "Arrêt après le dépôt en cours…"
+
+  defp footer_text(%{screen: :fixing, fix: %{running: true}}),
+    do: "Correction en cours · Esc arrêter après ce dépôt"
+
   defp footer_text(%{screen: :fixing}), do: "Esc retour aux résultats · q quitter"
 
   defp block(title, color) do

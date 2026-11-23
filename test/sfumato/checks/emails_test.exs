@@ -3,67 +3,124 @@ defmodule Sfumato.Checks.EmailsTest do
 
   alias Sfumato.Checks.Emails
 
-  defp commit(author, committer \\ nil, extra \\ %{}) do
-    Map.merge(
+  defp api_commit(author, committer \\ nil) do
+    %{
+      "sha" => "abc1234def",
+      "html_url" => "https://github.com/moi/projet/commit/abc1234def",
+      "commit" => %{
+        "message" => "Corrige le parseur\n\nDétails sur plusieurs lignes.",
+        "author" => %{"name" => "Moi", "email" => author, "date" => "2025-03-01T10:00:00Z"},
+        "committer" => %{"name" => "CI", "email" => committer || author}
+      }
+    }
+  end
+
+  defp known(emails), do: MapSet.new(emails)
+
+  describe "extract_occurrences/2" do
+    test "garde le dépôt, le commit, le rôle et l'emplacement" do
+      records = [Emails.from_api(api_commit("Moi@Example.com", "ci@example.org"), "moi/projet")]
+
+      assert [{"moi@example.com", occ}] =
+               Emails.extract_occurrences(records, known(["moi@example.com"]))
+
+      assert occ == %{
+               repo: "moi/projet",
+               sha: "abc1234def",
+               url: "https://github.com/moi/projet/commit/abc1234def",
+               date: "2025-03-01T10:00:00Z",
+               message: "Corrige le parseur",
+               roles: [:author],
+               location: :history
+             }
+    end
+
+    test "ignore les emails qui ne sont pas rattachés au compte" do
+      records = [Emails.from_api(api_commit("autre@ex.org"), "moi/projet")]
+      assert Emails.extract_occurrences(records, known(["moi@example.com"])) == []
+    end
+
+    test "un même email auteur et committer donne une seule occurrence" do
+      records = [Emails.from_api(api_commit("moi@example.com"), "moi/projet")]
+
+      assert [{"moi@example.com", %{roles: [:author, :committer]}}] =
+               Emails.extract_occurrences(records, known(["moi@example.com"]))
+    end
+
+    test "un commit vu par plusieurs sources n'est gardé qu'une fois, la première" do
+      git = %{
+        Emails.from_api(api_commit("moi@example.com"), "moi/projet")
+        | location: :pull_request
+      }
+
+      api = Emails.from_api(api_commit("moi@example.com"), "moi/projet")
+
+      assert [{_, %{location: :pull_request}}] =
+               Emails.extract_occurrences([git, api], known(["moi@example.com"]))
+    end
+
+    test "ignore les adresses noreply GitHub, même si on les lui passe" do
+      records = [
+        Emails.from_api(
+          api_commit("123+moi@users.noreply.github.com", "noreply@github.com"),
+          "x/y"
+        )
+      ]
+
+      all = known(["123+moi@users.noreply.github.com", "noreply@github.com"])
+      assert Emails.extract_occurrences(records, all) == []
+    end
+
+    test "supporte un commit sans message, url ni auteur" do
+      item = %{"sha" => "f00", "commit" => %{"committer" => %{"email" => "a@b.fr"}}}
+
+      assert [{"a@b.fr", %{message: "", url: nil, date: nil, roles: [:committer]}}] =
+               Emails.extract_occurrences([Emails.from_api(item, "x/y")], known(["a@b.fr"]))
+    end
+  end
+
+  describe "known_emails/4" do
+    defp git_record(
+           name,
+           email,
+           committer_name \\ "GitHub",
+           committer_email \\ "noreply@github.com"
+         ) do
       %{
-        "sha" => "abc1234def",
-        "html_url" => "https://github.com/moi/projet/commit/abc1234def",
-        "commit" => %{
-          "message" => "Corrige le parseur\n\nDétails sur plusieurs lignes.",
-          "author" => %{"email" => author, "date" => "2025-03-01T10:00:00Z"},
-          "committer" => %{"email" => committer || author}
-        }
-      },
-      extra
-    )
-  end
+        author_name: name,
+        author_email: email,
+        committer_name: committer_name,
+        committer_email: committer_email
+      }
+    end
 
-  defp emails(pairs), do: Enum.map(pairs, &elem(&1, 0))
+    test "réunit emails liés, manifestes, profil et commits signés de son nom" do
+      git = [
+        git_record("Lukian B.", "Perso@Ex.com"),
+        git_record("moi", "login@ex.com"),
+        git_record("Quelqu'un", "autre@ex.org"),
+        git_record("bot", "bot@ex.org", "Lukian B.", "ci-perso@ex.com")
+      ]
 
-  test "extrait les emails d'auteur et de committer" do
-    commits = [commit("Moi@Example.com", "ci@example.org")]
+      profile = %{"login" => "Moi", "name" => "Lukian B.", "email" => "public@ex.com"}
+      manifests = [%{"emails" => ["ancien@ex.com"]}, %{"emails" => nil}]
 
-    assert Enum.sort(emails(Emails.extract_occurrences(commits, "moi/projet"))) ==
-             ["ci@example.org", "moi@example.com"]
-  end
+      assert Emails.known_emails(["lie@ex.com", nil], git, profile, manifests) ==
+               MapSet.new([
+                 "lie@ex.com",
+                 "perso@ex.com",
+                 "login@ex.com",
+                 "ci-perso@ex.com",
+                 "ancien@ex.com",
+                 "public@ex.com"
+               ])
+    end
 
-  test "garde le dépôt, le commit et le rôle de chaque occurrence" do
-    [{"moi@example.com", occ}, {"ci@example.org", ci}] =
-      [commit("moi@example.com", "ci@example.org")]
-      |> Emails.extract_occurrences("moi/projet")
-      |> Enum.sort_by(&elem(&1, 0), :desc)
+    test "un profil sans nom ni email ne rattache que par le login" do
+      git = [git_record("", "vide@ex.com"), git_record("moi", "login@ex.com")]
+      profile = %{"login" => "moi", "name" => nil, "email" => nil}
 
-    assert occ == %{
-             repo: "moi/projet",
-             sha: "abc1234def",
-             url: "https://github.com/moi/projet/commit/abc1234def",
-             date: "2025-03-01T10:00:00Z",
-             message: "Corrige le parseur",
-             roles: [:author]
-           }
-
-    assert ci.roles == [:committer]
-  end
-
-  test "un même email auteur et committer donne une seule occurrence" do
-    assert [{"moi@example.com", %{roles: [:author, :committer]}}] =
-             Emails.extract_occurrences([commit("moi@example.com")], "moi/projet")
-  end
-
-  test "ignore les adresses noreply GitHub" do
-    commits = [commit("123+moi@users.noreply.github.com", "noreply@github.com")]
-    assert Emails.extract_occurrences(commits, "moi/projet") == []
-  end
-
-  test "ignore les emails absents ou vides" do
-    commits = [%{"commit" => %{"author" => nil, "committer" => %{"email" => ""}}}]
-    assert Emails.extract_occurrences(commits, "moi/projet") == []
-  end
-
-  test "supporte un commit sans message ni url" do
-    c = %{"sha" => "f00", "commit" => %{"author" => %{"email" => "a@b.fr"}}}
-
-    assert [{"a@b.fr", %{message: "", url: nil, date: nil, sha: "f00"}}] =
-             Emails.extract_occurrences([c], "x/y")
+      assert Emails.known_emails([], git, profile, []) == MapSet.new(["login@ex.com"])
+    end
   end
 end

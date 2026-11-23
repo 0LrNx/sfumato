@@ -13,13 +13,19 @@ defmodule Sfumato.Finding do
   @type severity :: :low | :medium | :high
   @type role :: :author | :committer
 
+  # :history      atteignable depuis une branche ou un tag (corrigeable) ;
+  # :pull_request n'existe plus que dans une PR (lecture seule) ;
+  # :stale        ancien commit réécrit, encore servi par GitHub.
+  @type location :: :history | :pull_request | :stale
+
   @type occurrence :: %{
           repo: String.t(),
           sha: String.t(),
           url: String.t() | nil,
           date: String.t() | nil,
           message: String.t(),
-          roles: [role()]
+          roles: [role()],
+          location: location()
         }
 
   @type t :: %__MODULE__{

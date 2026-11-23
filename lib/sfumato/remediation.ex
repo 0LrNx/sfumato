@@ -8,18 +8,19 @@ defmodule Sfumato.Remediation do
   """
 
   alias Sfumato.Finding
+  alias Sfumato.GitHub.Repo
 
   @doc "Adresse noreply GitHub d'un compte (`ID+login@users.noreply.github.com`)."
   @spec noreply_email(integer(), String.t()) :: String.t()
   def noreply_email(id, login), do: "#{id}+#{login}@users.noreply.github.com"
 
-  @doc "Vrai si le dépôt `owner/nom` appartient à `user` (donc réécrivable par lui)."
+  @doc """
+  Vrai si le dépôt (ou wiki, ou gist : voir `Sfumato.GitHub.Repo`) appartient
+  à `user`, donc réécrivable par lui.
+  """
   @spec owned?(String.t(), String.t()) :: boolean()
   def owned?(repo, user) do
-    case String.split(repo, "/", parts: 2) do
-      [owner, _name] -> String.downcase(owner) == String.downcase(user)
-      _ -> false
-    end
+    String.contains?(repo, "/") and String.downcase(Repo.owner(repo)) == String.downcase(user)
   end
 
   @doc """
@@ -54,7 +55,7 @@ defmodule Sfumato.Remediation do
   @spec repo_commands(String.t(), String.t()) :: [String.t()]
   def repo_commands(repo, mailmap_path) do
     dir = repo |> String.split("/") |> List.last()
-    url = "https://github.com/#{repo}.git"
+    url = Repo.remote_url(repo)
 
     [
       "git clone --mirror #{url}",
@@ -72,14 +73,21 @@ defmodule Sfumato.Remediation do
   @doc """
   Ce que la correction automatique va faire : les emails à remplacer (ceux
   vus au moins une fois comme auteur, donc à l'utilisateur) et les dépôts de
-  `login` où ils apparaissent.
+  `login` où ils apparaissent dans une branche ou un tag. Les commits qui ne
+  vivent plus que dans une PR ne sont pas réécrivables (`refs/pull/*` en
+  lecture seule).
   """
   @spec fix_plan([Finding.t()], String.t()) :: %{emails: [String.t()], repos: [String.t()]}
   def fix_plan(findings, login) do
     {mine, _unsure} = split_emails(findings)
 
     repos =
-      for f <- mine, occ <- f.occurrences, owned?(occ.repo, login), uniq: true, do: occ.repo
+      for f <- mine,
+          occ <- f.occurrences,
+          Map.get(occ, :location, :history) == :history,
+          owned?(occ.repo, login),
+          uniq: true,
+          do: occ.repo
 
     %{emails: Enum.map(mine, & &1.subject), repos: Enum.sort(repos)}
   end
