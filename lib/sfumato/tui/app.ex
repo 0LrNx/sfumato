@@ -2,7 +2,9 @@ defmodule Sfumato.TUI.App do
   @moduledoc """
   TUI principal (runtime callback d'ExRatatui).
 
-  Écrans : `:home` (saisie du pseudo) -> `:scanning` -> `:results`.
+  Écrans : `:home` (saisie du pseudo) -> `:scanning` -> `:results`
+  (fuites) -> `:repos` (dépôts de la fuite) -> `:commits` (commits du dépôt).
+  Entrée descend d'un niveau, Esc remonte.
   Le scan tourne dans une Task ; le résultat revient par `handle_info/2`.
   """
 
@@ -15,6 +17,9 @@ defmodule Sfumato.TUI.App do
   alias ExRatatui.Widgets.List, as: ListWidget
   alias Sfumato.Scanner
   alias Sfumato.TUI.WinConsole
+
+  @highlight %Style{fg: :black, bg: :yellow, modifiers: [:bold]}
+  @dim %Style{fg: :dark_gray}
 
   # -- cycle de vie -------------------------------------------------------
 
@@ -31,7 +36,10 @@ defmodule Sfumato.TUI.App do
        input: ExRatatui.text_input_new(),
        user: nil,
        findings: [],
+       # Index sélectionné à chaque niveau de navigation.
        selected: 0,
+       repo_selected: 0,
+       commit_selected: 0,
        error: nil
      }}
   end
@@ -45,7 +53,7 @@ defmodule Sfumato.TUI.App do
 
     [
       {header_widget(state), header},
-      {footer_widget(state.screen), footer}
+      {footer_widget(state), footer}
       | body_widgets(state, body)
     ]
   end
@@ -86,19 +94,95 @@ defmodule Sfumato.TUI.App do
 
   defp on_key(:scanning, _key, state), do: {:noreply, state}
 
-  # Résultats
-  defp on_key(:results, %Event.Key{code: "q"}, state), do: {:stop, state}
+  # Navigation (résultats, dépôts, commits) : touches communes
+  defp on_key(_screen, %Event.Key{code: "q"}, state), do: {:stop, state}
+
+  defp on_key(screen, %Event.Key{code: code}, state) when code in ["up", "k"],
+    do: {:noreply, move(state, screen, -1)}
+
+  defp on_key(screen, %Event.Key{code: code}, state) when code in ["down", "j"],
+    do: {:noreply, move(state, screen, +1)}
+
+  # Résultats -> dépôts de la fuite sélectionnée
   defp on_key(:results, %Event.Key{code: "esc"}, state), do: {:noreply, %{state | screen: :home}}
 
-  defp on_key(:results, %Event.Key{code: code}, state) when code in ["up", "k"],
-    do: {:noreply, %{state | selected: max(state.selected - 1, 0)}}
-
-  defp on_key(:results, %Event.Key{code: code}, state) when code in ["down", "j"] do
-    last = max(length(state.findings) - 1, 0)
-    {:noreply, %{state | selected: min(state.selected + 1, last)}}
+  defp on_key(:results, %Event.Key{code: "enter"}, state) do
+    case repo_groups(state) do
+      [] -> {:noreply, state}
+      _ -> {:noreply, %{state | screen: :repos, repo_selected: 0}}
+    end
   end
 
-  defp on_key(:results, _key, state), do: {:noreply, state}
+  # Dépôts -> commits du dépôt sélectionné
+  defp on_key(:repos, %Event.Key{code: "esc"}, state), do: {:noreply, %{state | screen: :results}}
+
+  defp on_key(:repos, %Event.Key{code: "enter"}, state),
+    do: {:noreply, %{state | screen: :commits, commit_selected: 0}}
+
+  # Commits
+  defp on_key(:commits, %Event.Key{code: "esc"}, state), do: {:noreply, %{state | screen: :repos}}
+
+  defp on_key(:commits, %Event.Key{code: "o"}, state) do
+    with %{url: url} when is_binary(url) <- current_commit(state), do: open_url(url)
+    {:noreply, state}
+  end
+
+  defp on_key(_screen, _key, state), do: {:noreply, state}
+
+  # Déplace la sélection du niveau courant, bornée à la liste affichée.
+  defp move(state, screen, delta) do
+    {field, count} =
+      case screen do
+        :results -> {:selected, length(state.findings)}
+        :repos -> {:repo_selected, length(repo_groups(state))}
+        :commits -> {:commit_selected, length(current_commits(state))}
+      end
+
+    value = state |> Map.fetch!(field) |> Kernel.+(delta) |> min(count - 1) |> max(0)
+    Map.put(state, field, value)
+  end
+
+  # -- sélection courante -------------------------------------------------
+
+  defp current_finding(state), do: Enum.at(state.findings, state.selected)
+
+  # Occurrences de la fuite courante regroupées par dépôt :
+  # [{repo, [occurrence]}], dépôts les plus touchés d'abord.
+  defp repo_groups(state) do
+    case current_finding(state) do
+      nil -> []
+      finding -> group_by_repo(finding.occurrences)
+    end
+  end
+
+  defp group_by_repo(occurrences) do
+    occurrences
+    |> Enum.group_by(& &1.repo)
+    |> Enum.sort_by(fn {repo, occs} -> {-length(occs), repo} end)
+  end
+
+  defp current_repo(state), do: Enum.at(repo_groups(state), state.repo_selected)
+
+  defp current_commits(state) do
+    case current_repo(state) do
+      {_repo, occs} -> occs
+      nil -> []
+    end
+  end
+
+  defp current_commit(state), do: Enum.at(current_commits(state), state.commit_selected)
+
+  defp open_url(url) do
+    {cmd, args} =
+      case :os.type() do
+        {:win32, _} -> {"rundll32", ["url.dll,FileProtocolHandler", url]}
+        {:unix, :darwin} -> {"open", [url]}
+        _ -> {"xdg-open", [url]}
+      end
+
+    # Hors du processus TUI : un navigateur lent ne doit pas geler l'écran.
+    Task.start(fn -> System.cmd(cmd, args, stderr_to_stdout: true) end)
+  end
 
   # -- messages asynchrones ----------------------------------------------
 
@@ -153,10 +237,7 @@ defmodule Sfumato.TUI.App do
     status =
       case state.error do
         nil ->
-          %Paragraph{
-            text: "\n  Entre un pseudo GitHub puis appuie sur Entrée.",
-            style: %Style{fg: :dark_gray}
-          }
+          %Paragraph{text: "\n  Entre un pseudo GitHub puis appuie sur Entrée.", style: @dim}
 
         message ->
           %Paragraph{text: "\n  #{message}", style: %Style{fg: :red, modifiers: [:bold]}}
@@ -192,29 +273,107 @@ defmodule Sfumato.TUI.App do
     ]
   end
 
+  # Niveau 1 : les fuites
   defp body_widgets(%{screen: :results} = state, body) do
-    [list_rect, detail_rect] =
-      Layout.split(body, :horizontal, [{:percentage, 40}, {:percentage, 60}])
+    finding = current_finding(state)
 
-    selected = Enum.at(state.findings, state.selected)
-
-    [
-      {%ListWidget{
-         items: Enum.map(state.findings, &list_label/1),
-         selected: state.selected,
-         highlight_symbol: "› ",
-         highlight_style: %Style{fg: :black, bg: :yellow, modifiers: [:bold]},
-         block: block(" Fuites (#{length(state.findings)}) ", :yellow)
-       }, list_rect},
-      {%Paragraph{text: detail_text(selected), block: block(" Détail ", :dark_gray)}, detail_rect}
-    ]
+    split_view(
+      body,
+      list(
+        Enum.map(state.findings, &"[#{severity_label(&1.severity)}] #{&1.title}"),
+        state.selected,
+        " Fuites (#{length(state.findings)}) "
+      ),
+      detail(finding_text(finding))
+    )
   end
 
-  defp list_label(f), do: "[#{severity_label(f.severity)}] #{f.title}"
+  # Niveau 2 : les dépôts de la fuite
+  defp body_widgets(%{screen: :repos} = state, body) do
+    groups = repo_groups(state)
+    {_repo, occs} = current_repo(state)
 
-  defp detail_text(f) do
-    "\n  #{f.title}\n\n  #{f.detail}\n\n  Correction :\n  #{f.fix}"
+    split_view(
+      body,
+      list(
+        Enum.map(groups, fn {repo, o} -> "#{repo} (#{length(o)})" end),
+        state.repo_selected,
+        " Dépôts (#{length(groups)}) · #{email_of(current_finding(state))} "
+      ),
+      detail(Enum.map_join(occs, "\n", &("  " <> commit_line(&1))), " Commits ")
+    )
   end
+
+  # Niveau 3 : les commits du dépôt
+  defp body_widgets(%{screen: :commits} = state, body) do
+    {repo, occs} = current_repo(state)
+
+    split_view(
+      body,
+      list(Enum.map(occs, &commit_line/1), state.commit_selected, " #{repo} (#{length(occs)}) "),
+      detail(commit_text(current_commit(state)), " Commit ")
+    )
+  end
+
+  defp split_view(body, left, right) do
+    [left_rect, right_rect] =
+      Layout.split(body, :horizontal, [{:percentage, 45}, {:percentage, 55}])
+
+    [{left, left_rect}, {right, right_rect}]
+  end
+
+  defp list(items, selected, title) do
+    %ListWidget{
+      items: items,
+      selected: selected,
+      highlight_symbol: "› ",
+      highlight_style: @highlight,
+      block: block(title, :yellow)
+    }
+  end
+
+  defp detail(text, title \\ " Détail "),
+    do: %Paragraph{text: text, wrap: true, block: block(title, :dark_gray)}
+
+  defp finding_text(f) do
+    repos =
+      case group_by_repo(f.occurrences) do
+        [] ->
+          ""
+
+        groups ->
+          lines = Enum.map_join(groups, "\n", fn {repo, o} -> "    #{repo} (#{length(o)})" end)
+          "\n\n  Dépôts concernés :\n#{lines}\n\n  Entrée : voir les dépôts et commits"
+      end
+
+    "\n  #{f.title}\n\n  #{f.detail}#{repos}\n\n  Correction :\n  #{f.fix}"
+  end
+
+  defp commit_text(c) do
+    """
+
+      #{c.message}
+
+      Dépôt   : #{c.repo}
+      Commit  : #{c.sha}
+      Date    : #{c.date || "inconnue"}
+      Rôle    : #{roles_label(c.roles)}
+      Lien    : #{c.url || "—"}
+    """
+  end
+
+  defp commit_line(c), do: "#{short_sha(c.sha)}  #{short_date(c.date)}  #{c.message}"
+
+  defp short_sha(sha), do: String.slice(sha, 0, 7)
+  defp short_date(nil), do: "          "
+  defp short_date(date), do: String.slice(date, 0, 10)
+
+  defp roles_label([:author, :committer]), do: "auteur et committer"
+  defp roles_label([:author]), do: "auteur"
+  defp roles_label([:committer]), do: "committer"
+
+  defp email_of(%{title: "Email exposé : " <> email}), do: email
+  defp email_of(%{title: title}), do: title
 
   defp severity_label(:high), do: "ÉLEVÉ"
   defp severity_label(:medium), do: "MOYEN"
@@ -226,18 +385,24 @@ defmodule Sfumato.TUI.App do
     %Paragraph{
       text: "  sfumato · audit d'empreinte GitHub#{target}",
       style: %Style{fg: :cyan, modifiers: [:bold]},
-      block: %Block{borders: [:all], border_type: :rounded, border_style: %Style{fg: :dark_gray}}
+      block: %Block{borders: [:all], border_type: :rounded, border_style: @dim}
     }
   end
 
-  defp footer_widget(:home),
-    do: %Paragraph{text: "  Entrée scanner · Esc quitter", style: %Style{fg: :dark_gray}}
+  defp footer_widget(state), do: %Paragraph{text: "  " <> footer_text(state), style: @dim}
 
-  defp footer_widget(:scanning),
-    do: %Paragraph{text: "  Esc annuler", style: %Style{fg: :dark_gray}}
+  defp footer_text(%{screen: :home}), do: "Entrée scanner · Esc quitter"
+  defp footer_text(%{screen: :scanning}), do: "Esc annuler"
+  defp footer_text(%{screen: :results, findings: []}), do: "Esc retour · q quitter"
 
-  defp footer_widget(:results),
-    do: %Paragraph{text: "  ↑/↓ naviguer · Esc retour · q quitter", style: %Style{fg: :dark_gray}}
+  defp footer_text(%{screen: :results}),
+    do: "↑/↓ naviguer · Entrée dépôts · Esc retour · q quitter"
+
+  defp footer_text(%{screen: :repos}),
+    do: "↑/↓ naviguer · Entrée commits · Esc retour · q quitter"
+
+  defp footer_text(%{screen: :commits}),
+    do: "↑/↓ naviguer · o ouvrir dans le navigateur · Esc retour · q quitter"
 
   defp block(title, color) do
     %Block{

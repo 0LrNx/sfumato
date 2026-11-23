@@ -35,15 +35,24 @@ defmodule Sfumato.TUI.WinConsole do
   """
 
   @doc "Retire le mode VT input de la console. Renvoie `{:ok, {ancien, nouveau}}`."
-  @spec disable_vt_input() :: {:ok, {non_neg_integer(), non_neg_integer()}} | {:error, term()} | :noop
+  @spec disable_vt_input() ::
+          {:ok, {non_neg_integer(), non_neg_integer()}} | {:error, term()} | :noop
   def disable_vt_input do
     if match?({:win32, _}, :os.type()), do: run(), else: :noop
   end
 
   defp run do
-    encoded = @script |> :unicode.characters_to_binary(:utf8, {:utf16, :little}) |> Base.encode64()
+    encoded =
+      @script |> :unicode.characters_to_binary(:utf8, {:utf16, :little}) |> Base.encode64()
 
-    args = ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded]
+    args = [
+      "-NoProfile",
+      "-NonInteractive",
+      "-ExecutionPolicy",
+      "Bypass",
+      "-EncodedCommand",
+      encoded
+    ]
 
     # stderr redirigé : rien ne doit s'écrire par-dessus le TUI.
     case System.cmd("powershell", args, stderr_to_stdout: true) do
