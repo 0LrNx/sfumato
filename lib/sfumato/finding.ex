@@ -8,7 +8,7 @@ defmodule Sfumato.Finding do
   """
 
   @enforce_keys [:check, :severity, :title]
-  defstruct [:check, :severity, :title, detail: "", fix: "", occurrences: []]
+  defstruct [:check, :severity, :title, subject: nil, detail: "", fix: "", occurrences: []]
 
   @type severity :: :low | :medium | :high
   @type role :: :author | :committer
@@ -26,6 +26,8 @@ defmodule Sfumato.Finding do
           check: atom(),
           severity: severity(),
           title: String.t(),
+          # La donnée exposée elle-même (ex. : l'email), si le check la connaît.
+          subject: String.t() | nil,
           detail: String.t(),
           fix: String.t(),
           occurrences: [occurrence()]

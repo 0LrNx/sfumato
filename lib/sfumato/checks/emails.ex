@@ -114,6 +114,7 @@ defmodule Sfumato.Checks.Emails do
       check: :emails,
       severity: :high,
       title: "Email exposé : #{email}",
+      subject: email,
       detail:
         "Présent dans #{length(occurrences)} commit(s) publics sur #{repo_count} dépôt(s) " <>
           "(auteur ou committer). Scan limité aux #{@max_repos} premiers dépôts et " <>

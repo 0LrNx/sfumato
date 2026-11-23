@@ -15,11 +15,13 @@ defmodule Sfumato.TUI.App do
   alias ExRatatui.Widgets.{Block, Paragraph, TextInput}
   # Alias renommé pour ne pas masquer le module List d'Elixir.
   alias ExRatatui.Widgets.List, as: ListWidget
-  alias Sfumato.Scanner
+  alias Sfumato.{Remediation, Rewriter, Scanner}
+  alias Sfumato.GitHub.Client
   alias Sfumato.TUI.WinConsole
 
   @highlight %Style{fg: :black, bg: :yellow, modifiers: [:bold]}
   @dim %Style{fg: :dark_gray}
+  @nav_screens [:results, :repos, :commits]
 
   # -- cycle de vie -------------------------------------------------------
 
@@ -40,6 +42,12 @@ defmodule Sfumato.TUI.App do
        selected: 0,
        repo_selected: 0,
        commit_selected: 0,
+       # Profil GitHub de la cible (id, login), pour l'adresse noreply.
+       profile: nil,
+       # Message ponctuel affiché en pied de page (effacé à la touche suivante).
+       notice: nil,
+       # Correction automatique en cours de préparation ou d'exécution.
+       fix: nil,
        error: nil
      }}
   end
@@ -63,7 +71,14 @@ defmodule Sfumato.TUI.App do
   @impl true
   def handle_event(%Event.Key{kind: "press"} = key, state) do
     key = normalize_key(key)
-    if quit_combo?(key), do: {:stop, state}, else: on_key(state.screen, key, state)
+    state = %{state | notice: nil}
+
+    cond do
+      # Quitter en plein push forcé laisserait un dépôt à moitié traité.
+      fixing?(state) -> {:noreply, state}
+      quit_combo?(key) -> {:stop, state}
+      true -> on_key(state.screen, key, state)
+    end
   end
 
   # Windows envoie aussi les "release" : on les ignore, comme le reste.
@@ -78,6 +93,9 @@ defmodule Sfumato.TUI.App do
 
   defp quit_combo?(%Event.Key{code: "c", modifiers: mods}), do: "ctrl" in List.wrap(mods)
   defp quit_combo?(_), do: false
+
+  defp fixing?(%{fix: %{running: true}}), do: true
+  defp fixing?(_), do: false
 
   # Accueil
   defp on_key(:home, %Event.Key{code: "esc"}, state), do: {:stop, state}
@@ -94,14 +112,40 @@ defmodule Sfumato.TUI.App do
 
   defp on_key(:scanning, _key, state), do: {:noreply, state}
 
+  # Confirmation de la correction : saisie du pseudo (avant les touches
+  # communes, sinon q/j/k/m ne pourraient pas être tapés).
+  defp on_key(:fix_confirm, %Event.Key{code: "esc"}, state),
+    do: {:noreply, %{state | screen: :results, fix: nil}}
+
+  defp on_key(:fix_confirm, %Event.Key{code: "enter"}, state), do: {:noreply, confirm_fix(state)}
+
+  defp on_key(:fix_confirm, %Event.Key{code: code}, state) do
+    :ok = ExRatatui.text_input_handle_key(state.fix.confirm, code)
+    {:noreply, state}
+  end
+
+  # Correction terminée (pendant l'exécution, handle_event ignore tout).
+  defp on_key(:fixing, %Event.Key{code: "esc"}, state),
+    do: {:noreply, %{state | screen: :results}}
+
   # Navigation (résultats, dépôts, commits) : touches communes
   defp on_key(_screen, %Event.Key{code: "q"}, state), do: {:stop, state}
 
-  defp on_key(screen, %Event.Key{code: code}, state) when code in ["up", "k"],
-    do: {:noreply, move(state, screen, -1)}
+  defp on_key(screen, %Event.Key{code: code}, state)
+       when screen in @nav_screens and code in ["up", "k"],
+       do: {:noreply, move(state, screen, -1)}
 
-  defp on_key(screen, %Event.Key{code: code}, state) when code in ["down", "j"],
-    do: {:noreply, move(state, screen, +1)}
+  defp on_key(screen, %Event.Key{code: code}, state)
+       when screen in @nav_screens and code in ["down", "j"],
+       do: {:noreply, move(state, screen, +1)}
+
+  defp on_key(screen, %Event.Key{code: "m"}, %{findings: [_ | _]} = state)
+       when screen in @nav_screens,
+       do: {:noreply, write_mailmap(state)}
+
+  defp on_key(screen, %Event.Key{code: "c"}, %{findings: [_ | _]} = state)
+       when screen in @nav_screens,
+       do: {:noreply, open_fix(state)}
 
   # Résultats -> dépôts de la fuite sélectionnée
   defp on_key(:results, %Event.Key{code: "esc"}, state), do: {:noreply, %{state | screen: :home}}
@@ -172,6 +216,85 @@ defmodule Sfumato.TUI.App do
 
   defp current_commit(state), do: Enum.at(current_commits(state), state.commit_selected)
 
+  # -- remédiation --------------------------------------------------------
+
+  defp mailmap_path(%{profile: %{"login" => login}}), do: Path.expand("mailmap-#{login}.txt")
+  defp mailmap_path(state), do: Path.expand("mailmap-#{state.user}.txt")
+
+  defp write_mailmap(%{profile: %{"id" => id, "login" => login}} = state) do
+    path = mailmap_path(state)
+    content = Remediation.mailmap(state.findings, Remediation.noreply_email(id, login))
+
+    case File.write(path, content) do
+      :ok -> %{state | notice: {:ok, "Mailmap écrit : #{path}"}}
+      {:error, reason} -> %{state | notice: {:error, "Écriture impossible (#{reason}) : #{path}"}}
+    end
+  end
+
+  defp write_mailmap(state),
+    do: %{state | notice: {:error, "Profil GitHub inconnu : impossible de générer le mailmap."}}
+
+  # Prépare l'écran de confirmation de la correction automatique.
+  defp open_fix(%{profile: %{"id" => id, "login" => login}} = state) do
+    case Remediation.fix_plan(state.findings, login) do
+      %{repos: []} ->
+        %{state | notice: {:error, "Aucun de tes dépôts n'est concerné : rien à corriger ici."}}
+
+      plan ->
+        fix = %{
+          plan: plan,
+          login: login,
+          noreply: Remediation.noreply_email(id, login),
+          # Créé ici (événement), jamais dans render/2.
+          confirm: ExRatatui.text_input_new(),
+          backup_root: nil,
+          status: Map.new(plan.repos, &{&1, :pending}),
+          running: false
+        }
+
+        %{state | screen: :fix_confirm, fix: fix}
+    end
+  end
+
+  defp open_fix(state),
+    do: %{state | notice: {:error, "Profil GitHub inconnu : relance un scan."}}
+
+  defp confirm_fix(%{fix: fix} = state) do
+    typed = fix.confirm |> ExRatatui.text_input_get_value() |> String.trim()
+
+    if String.downcase(typed) == String.downcase(fix.login) do
+      start_fix(state)
+    else
+      %{state | notice: {:error, "Tape exactement « #{fix.login} » pour confirmer."}}
+    end
+  end
+
+  defp start_fix(%{fix: fix} = state) do
+    stamp = Calendar.strftime(DateTime.utc_now(), "%Y%m%d-%H%M%S")
+    backup_root = Path.expand(Path.join("sfumato-backups", stamp))
+    %{emails: emails, repos: repos} = fix.plan
+    noreply = fix.noreply
+    parent = self()
+
+    # Un dépôt à la fois : les erreurs restent lisibles et GitHub n'est pas
+    # sollicité en parallèle.
+    {:ok, _} =
+      Task.start(fn ->
+        for repo <- repos do
+          notify = &send(parent, {:fix_progress, repo, {:running, &1}})
+
+          result =
+            Rewriter.run(repo, emails, noreply, backup_root: backup_root, notify: notify)
+
+          send(parent, {:fix_progress, repo, result})
+        end
+
+        send(parent, :fix_done)
+      end)
+
+    %{state | screen: :fixing, fix: %{fix | backup_root: backup_root, running: true}}
+  end
+
   defp open_url(url) do
     {cmd, args} =
       case :os.type() do
@@ -192,13 +315,22 @@ defmodule Sfumato.TUI.App do
     {:noreply, state}
   end
 
-  def handle_info({:scan_done, user, {:ok, findings}}, %{screen: :scanning, user: user} = state) do
-    {:noreply, %{state | screen: :results, findings: findings, selected: 0}}
+  def handle_info(
+        {:scan_done, user, {:ok, findings, profile}},
+        %{screen: :scanning, user: user} = state
+      ) do
+    {:noreply, %{state | screen: :results, findings: findings, profile: profile, selected: 0}}
   end
 
   def handle_info({:scan_done, user, {:error, reason}}, %{screen: :scanning, user: user} = state) do
     {:noreply, %{state | screen: :home, error: format_error(reason)}}
   end
+
+  def handle_info({:fix_progress, repo, status}, %{fix: %{} = fix} = state),
+    do: {:noreply, %{state | fix: %{fix | status: Map.put(fix.status, repo, status)}}}
+
+  def handle_info(:fix_done, %{fix: %{} = fix} = state),
+    do: {:noreply, %{state | fix: %{fix | running: false}}}
 
   # Messages périmés (scan annulé) ou inconnus
   def handle_info(_msg, state), do: {:noreply, state}
@@ -219,8 +351,16 @@ defmodule Sfumato.TUI.App do
 
       true ->
         parent = self()
-        {:ok, _} = Task.start(fn -> send(parent, {:scan_done, user, Scanner.run(user)}) end)
+        {:ok, _} = Task.start(fn -> send(parent, {:scan_done, user, scan(user)}) end)
         {:noreply, %{state | screen: :scanning, user: user, error: nil}}
+    end
+  end
+
+  # Le profil (id, login exact) sert à construire l'adresse noreply.
+  defp scan(user) do
+    with {:ok, profile} <- Client.get("/users/#{user}"),
+         {:ok, findings} <- Scanner.run(user) do
+      {:ok, findings, profile}
     end
   end
 
@@ -288,19 +428,79 @@ defmodule Sfumato.TUI.App do
     )
   end
 
+  # Correction automatique : confirmation
+  defp body_widgets(%{screen: :fix_confirm, fix: fix}, body) do
+    [text_rect, input_rect] = Layout.split(body, :vertical, [{:min, 0}, {:length, 3}])
+    repos = Enum.map_join(fix.plan.repos, "\n", &"    #{&1}")
+    emails = Enum.map_join(fix.plan.emails, "\n", &"    #{&1}")
+
+    text = """
+
+      Pour chacun de ces #{length(fix.plan.repos)} dépôt(s) :
+    #{repos}
+
+      1. sauvegarde complète (clone mirror) dans sfumato-backups/ ;
+      2. réécriture des commits (auteur et committer) qui utilisent :
+    #{emails}
+         -> #{fix.noreply}
+      3. push forcé de toutes les branches et tags sur GitHub.
+
+      Les SHA changent : les autres clones devront re-cloner, les commits
+      signés perdent leur signature. Les PR et les anciens SHA gardent
+      l'ancien email tant que le support GitHub ne les a pas purgés.
+      Les dépôts au-delà de la limite du scan ne sont pas traités.
+    """
+
+    [
+      {%Paragraph{text: text, wrap: true, block: block(" Correction automatique ", :red)},
+       text_rect},
+      {%TextInput{
+         state: fix.confirm,
+         placeholder: "Tape « #{fix.login} » pour confirmer…",
+         block: block(" Confirmation ", :red)
+       }, input_rect}
+    ]
+  end
+
+  # Correction automatique : progression
+  defp body_widgets(%{screen: :fixing, fix: fix}, body) do
+    lines = Enum.map_join(fix.plan.repos, "\n", &fix_line(&1, fix.status[&1]))
+
+    summary =
+      if fix.running do
+        "\n\n  En cours… ne ferme pas le terminal."
+      else
+        "\n\n  Terminé. Sauvegardes : #{fix.backup_root}\n" <>
+          "  Relance un scan pour vérifier (l'API GitHub peut mettre un peu de\n" <>
+          "  temps à refléter les nouveaux commits)."
+      end
+
+    [
+      {%Paragraph{
+         text: "\n" <> lines <> summary,
+         wrap: true,
+         block: block(" Correction automatique ", if(fix.running, do: :yellow, else: :green))
+       }, body}
+    ]
+  end
+
   # Niveau 2 : les dépôts de la fuite
   defp body_widgets(%{screen: :repos} = state, body) do
     groups = repo_groups(state)
-    {_repo, occs} = current_repo(state)
+    {repo, occs} = current_repo(state)
 
     split_view(
       body,
       list(
-        Enum.map(groups, fn {repo, o} -> "#{repo} (#{length(o)})" end),
+        Enum.map(groups, fn {r, o} -> "#{ownership_tag(state, r)} #{r} (#{length(o)})" end),
         state.repo_selected,
-        " Dépôts (#{length(groups)}) · #{email_of(current_finding(state))} "
+        " Dépôts (#{length(groups)}) · #{current_finding(state).subject || current_finding(state).title} "
       ),
-      detail(Enum.map_join(occs, "\n", &("  " <> commit_line(&1))), " Commits ")
+      detail(
+        Enum.map_join(occs, "\n", &("  " <> commit_line(&1))) <>
+          "\n\n" <> remediation_text(state, repo),
+        " Commits "
+      )
     )
   end
 
@@ -372,8 +572,41 @@ defmodule Sfumato.TUI.App do
   defp roles_label([:author]), do: "auteur"
   defp roles_label([:committer]), do: "committer"
 
-  defp email_of(%{title: "Email exposé : " <> email}), do: email
-  defp email_of(%{title: title}), do: title
+  defp fix_line(repo, :pending), do: "  ·  #{repo}  en attente"
+  defp fix_line(repo, {:running, :backup}), do: "  …  #{repo}  sauvegarde"
+  defp fix_line(repo, {:running, :rewrite}), do: "  …  #{repo}  réécriture"
+  defp fix_line(repo, {:running, :push}), do: "  …  #{repo}  push forcé"
+  defp fix_line(repo, {:ok, :rewritten}), do: "  ✓  #{repo}  réécrit et poussé"
+  defp fix_line(repo, {:ok, :unchanged}), do: "  =  #{repo}  rien à changer"
+
+  defp fix_line(repo, {:error, step, out}) do
+    # Les dernières lignes de git portent la cause (ex. : branche protégée).
+    reason = out |> String.split("\n", trim: true) |> Enum.take(-2) |> Enum.join(" / ")
+    "  ✗  #{repo}  échec (#{step}) : #{reason}"
+  end
+
+  defp owned?(state, repo), do: Remediation.owned?(repo, target_login(state))
+
+  defp target_login(%{profile: %{"login" => login}}), do: login
+  defp target_login(state), do: state.user
+
+  defp ownership_tag(state, repo), do: if(owned?(state, repo), do: "[à toi]  ", else: "[externe]")
+
+  defp remediation_text(state, repo) do
+    if owned?(state, repo) do
+      commands =
+        Enum.map_join(Remediation.repo_commands(repo, mailmap_path(state)), "\n", &("    " <> &1))
+
+      "  Correction (ton dépôt) : générer le mailmap avec m, puis\n" <>
+        "  dans un dossier de travail :\n\n#{commands}\n\n" <>
+        "  Les SHA changent : les autres clones devront re-cloner.\n" <>
+        "  Les anciens commits restent accessibles par SHA (et dans les PR)\n" <>
+        "  tant que le support GitHub ne les a pas purgés."
+    else
+      "  Dépôt externe : seul son mainteneur peut réécrire l'historique.\n" <>
+        "  Tu peux lui demander, mais un refus est courant (SHA cassés)."
+    end
+  end
 
   defp severity_label(:high), do: "ÉLEVÉ"
   defp severity_label(:medium), do: "MOYEN"
@@ -389,6 +622,12 @@ defmodule Sfumato.TUI.App do
     }
   end
 
+  defp footer_widget(%{notice: {:ok, text}}),
+    do: %Paragraph{text: "  " <> text, style: %Style{fg: :green, modifiers: [:bold]}}
+
+  defp footer_widget(%{notice: {:error, text}}),
+    do: %Paragraph{text: "  " <> text, style: %Style{fg: :red, modifiers: [:bold]}}
+
   defp footer_widget(state), do: %Paragraph{text: "  " <> footer_text(state), style: @dim}
 
   defp footer_text(%{screen: :home}), do: "Entrée scanner · Esc quitter"
@@ -396,13 +635,17 @@ defmodule Sfumato.TUI.App do
   defp footer_text(%{screen: :results, findings: []}), do: "Esc retour · q quitter"
 
   defp footer_text(%{screen: :results}),
-    do: "↑/↓ naviguer · Entrée dépôts · Esc retour · q quitter"
+    do: "↑/↓ naviguer · Entrée dépôts · c corriger · m mailmap · Esc retour · q quitter"
 
   defp footer_text(%{screen: :repos}),
-    do: "↑/↓ naviguer · Entrée commits · Esc retour · q quitter"
+    do: "↑/↓ naviguer · Entrée commits · c corriger · m mailmap · Esc retour · q quitter"
 
   defp footer_text(%{screen: :commits}),
-    do: "↑/↓ naviguer · o ouvrir dans le navigateur · Esc retour · q quitter"
+    do: "↑/↓ naviguer · o navigateur · c corriger · m mailmap · Esc retour · q quitter"
+
+  defp footer_text(%{screen: :fix_confirm}), do: "Entrée confirmer · Esc annuler"
+  defp footer_text(%{screen: :fixing, fix: %{running: true}}), do: "Correction en cours…"
+  defp footer_text(%{screen: :fixing}), do: "Esc retour aux résultats · q quitter"
 
   defp block(title, color) do
     %Block{

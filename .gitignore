@@ -22,3 +22,7 @@ erl_crash.dump
 # Ignore package tarball (built via "mix hex.build").
 sfumato-*.tar
 .env
+
+# Fichiers sfumato : contiennent des emails personnels.
+mailmap-*.txt
+/sfumato-backups/
