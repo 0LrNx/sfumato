@@ -118,7 +118,16 @@ defmodule Sfumato.TUI.App do
   defp start_login(state, mode \\ :login, return \\ :home) do
     case GhLogin.start(mode) do
       {:ok, port} ->
-        login = %{port: port, output: "", code: nil, url: nil, mode: mode, return: return}
+        login = %{
+          port: port,
+          output: "",
+          code: nil,
+          url: nil,
+          mode: mode,
+          return: return,
+          failed: nil
+        }
+
         %{state | screen: :login, login: login}
 
       {:error, :gh_missing} ->
@@ -132,7 +141,7 @@ defmodule Sfumato.TUI.App do
   end
 
   defp cancel_login(%{login: %{port: port, return: return}} = state) do
-    GhLogin.stop(port)
+    if port, do: GhLogin.stop(port)
     %{state | screen: return, login: nil}
   end
 
@@ -495,8 +504,18 @@ defmodule Sfumato.TUI.App do
 
       # Sans ce droit, chaque ancien dépôt resterait en privé à supprimer
       # à la main : autant l'ajouter d'abord.
+      # Relit les droits à chaque essai : le droit a pu être ajouté dans un
+      # autre terminal entre-temps.
       fix.mode == :recreate and fix.scope == :missing ->
-        %{state | notice: {:error, "Droit delete_repo manquant : Tab pour l'ajouter."}}
+        Client.reset()
+
+        check_scopes(%{
+          state
+          | notice:
+              {:error,
+               "Droit delete_repo manquant : Tab pour l'ajouter (ou " <>
+                 "#{GhLogin.command(:delete_repo)} dans un terminal), puis Entrée."}
+        })
 
       true ->
         start_fix(state)
@@ -643,32 +662,46 @@ defmodule Sfumato.TUI.App do
   end
 
   def handle_info({port, {:exit_status, status}}, %{login: %{port: port} = login} = state) do
-    state = %{state | screen: login.return, login: nil}
-
     cond do
       status == 0 and login.mode == :delete_repo ->
+        # Le vrai juge est le jeton : check_scopes relit ses droits.
         Client.reset()
-        {:noreply, check_scopes(%{state | notice: {:ok, "Droit delete_repo ajouté."}})}
+        state = %{state | screen: login.return, login: nil}
+        {:noreply, check_scopes(%{state | notice: {:ok, "Vérification du droit delete_repo…"}})}
 
       status == 0 ->
         Client.reset()
         check_auth()
-        {:noreply, %{state | notice: {:ok, "Connecté à GitHub."}}}
+
+        {:noreply,
+         %{state | screen: login.return, login: nil, notice: {:ok, "Connecté à GitHub."}}}
 
       true ->
-        reason = login.output |> String.split("\n", trim: true) |> List.last("code #{status}")
-
-        message =
-          if login.mode == :delete_repo,
-            do: "Échec (#{reason}). Lance dans un terminal : #{GhLogin.command(:delete_repo)}",
-            else: "Connexion échouée : #{reason}"
-
-        {:noreply, %{state | notice: {:error, message}}}
+        # Reste sur l'écran pour que la sortie de gh soit lisible (un
+        # message en pied de page disparaît à la touche suivante).
+        {:noreply, %{state | login: %{login | port: nil, failed: status}}}
     end
   end
 
-  def handle_info({:scopes, result}, %{fix: %{mode: :recreate} = fix} = state),
-    do: {:noreply, %{state | fix: %{fix | scope: scope_status(result)}}}
+  def handle_info({:scopes, result}, %{fix: %{mode: :recreate} = fix} = state) do
+    scope = scope_status(result)
+
+    notice =
+      case {state.notice, scope} do
+        {{:ok, "Vérification du droit delete_repo…"}, :ok} ->
+          {:ok, "Droit delete_repo ajouté : Entrée pour lancer la recréation."}
+
+        {{:ok, "Vérification du droit delete_repo…"}, :missing} ->
+          {:error,
+           "gh a fini mais le jeton n'a toujours pas delete_repo : lance " <>
+             "#{GhLogin.command(:delete_repo)} dans un terminal, puis Entrée ici."}
+
+        {notice, _} ->
+          notice
+      end
+
+    {:noreply, %{state | notice: notice, fix: %{fix | scope: scope}}}
+  end
 
   def handle_info(
         {:visibility, visibility},
@@ -806,6 +839,30 @@ defmodule Sfumato.TUI.App do
       {auth_widget(state.auth), auth_rect},
       {status, status_rect}
     ]
+  end
+
+  defp body_widgets(%{screen: :login, login: %{failed: status} = login}, body)
+       when is_integer(status) do
+    output =
+      login.output
+      |> String.split(~r/\r?\n/, trim: true)
+      |> Enum.take(-12)
+      |> Enum.map_join("\n", &("    " <> &1))
+
+    text = """
+
+      gh s'est arrêté (code #{status}). Sa sortie :
+
+    #{if output == "", do: "    (rien)", else: output}
+
+      Lance plutôt cette commande dans un terminal :
+
+        #{GhLogin.command(login.mode)}
+
+      puis reviens ici (Esc) : le droit est revérifié à la confirmation.
+    """
+
+    [{%Paragraph{text: text, block: block(" Échec de gh ", :red)}, body}]
   end
 
   defp body_widgets(%{screen: :login, login: login}, body) do
@@ -1314,6 +1371,7 @@ defmodule Sfumato.TUI.App do
   defp footer_widget(state), do: %Paragraph{text: "  " <> footer_text(state), style: @dim}
 
   defp footer_text(%{screen: :home}), do: "Entrée scanner · Tab connexion GitHub · Esc quitter"
+  defp footer_text(%{screen: :login, login: %{failed: s}}) when is_integer(s), do: "Esc retour"
   defp footer_text(%{screen: :login}), do: "o rouvrir le navigateur · Esc annuler"
   defp footer_text(%{screen: :scanning}), do: "Esc annuler"
   defp footer_text(%{screen: :results, findings: []}), do: "Esc retour · q quitter"
