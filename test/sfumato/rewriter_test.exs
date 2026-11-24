@@ -117,6 +117,7 @@ defmodule Sfumato.RewriterTest do
                )
     end
   end
+
   defp commit!(dir, author, message, opts \\ []) do
     committer = Keyword.get(opts, :committer, author)
 

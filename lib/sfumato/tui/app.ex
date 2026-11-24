@@ -15,7 +15,7 @@ defmodule Sfumato.TUI.App do
   alias ExRatatui.Widgets.{Block, Paragraph, TextInput}
   # Alias renommé pour ne pas masquer le module List d'Elixir.
   alias ExRatatui.Widgets.List, as: ListWidget
-  alias Sfumato.{Backups, Remediation, Rewriter, Scanner}
+  alias Sfumato.{Backups, Recreator, Remediation, Rewriter, Scanner}
   alias Sfumato.GitHub.Client
   alias Sfumato.TUI.{GhLogin, WinConsole}
 
@@ -113,10 +113,13 @@ defmodule Sfumato.TUI.App do
 
   # -- connexion GitHub (gh) ----------------------------------------------
 
-  defp start_login(state) do
-    case GhLogin.start() do
+  # `mode` : :login (connexion) ou :delete_repo (ajout du droit de
+  # suppression). `return` : écran où revenir ensuite.
+  defp start_login(state, mode \\ :login, return \\ :home) do
+    case GhLogin.start(mode) do
       {:ok, port} ->
-        %{state | screen: :login, login: %{port: port, output: "", code: nil, url: nil}}
+        login = %{port: port, output: "", code: nil, url: nil, mode: mode, return: return}
+        %{state | screen: :login, login: login}
 
       {:error, :gh_missing} ->
         %{
@@ -128,9 +131,9 @@ defmodule Sfumato.TUI.App do
     end
   end
 
-  defp cancel_login(%{login: %{port: port}} = state) do
+  defp cancel_login(%{login: %{port: port, return: return}} = state) do
     GhLogin.stop(port)
-    %{state | screen: :home, login: nil}
+    %{state | screen: return, login: nil}
   end
 
   defp cancel_login(state), do: %{state | screen: :home, login: nil}
@@ -145,6 +148,19 @@ defmodule Sfumato.TUI.App do
       send(parent, {:auth_status, source && %{source: source, login: login}})
     end)
   end
+
+  # La recréation supprime l'ancien dépôt : il faut le droit delete_repo.
+  defp check_scopes(%{fix: fix} = state) do
+    parent = self()
+    Task.start(fn -> send(parent, {:scopes, Client.scopes()}) end)
+    %{state | fix: %{fix | scope: :checking}}
+  end
+
+  defp scope_status({:ok, scopes}) when is_list(scopes),
+    do: if("delete_repo" in scopes, do: :ok, else: :missing)
+
+  defp scope_status({:ok, :unknown}), do: :unknown
+  defp scope_status({:error, reason}), do: {:error, Client.describe_error(reason)}
 
   # Accueil
   # Tab : touche que VS Code et les terminaux laissent passer (contrairement
@@ -183,6 +199,11 @@ defmodule Sfumato.TUI.App do
     {:noreply, %{state | fix: %{fix | cursor: cursor}}}
   end
 
+  # Liste encore vide (vérification de la visibilité en cours).
+  defp on_key(:fix_select, %Event.Key{code: code}, %{fix: %{all_repos: []}} = state)
+       when code != "esc",
+       do: {:noreply, state}
+
   defp on_key(:fix_select, %Event.Key{code: " "}, %{fix: fix} = state) do
     repo = Enum.at(fix.all_repos, fix.cursor)
     {:noreply, %{state | fix: %{fix | chosen: toggle(fix.chosen, repo)}}}
@@ -205,6 +226,9 @@ defmodule Sfumato.TUI.App do
     do: {:noreply, %{state | screen: :fix_select}}
 
   defp on_key(:fix_confirm, %Event.Key{code: "enter"}, state), do: {:noreply, confirm_fix(state)}
+
+  defp on_key(:fix_confirm, %Event.Key{code: "tab"}, %{fix: %{mode: :recreate}} = state),
+    do: {:noreply, start_login(state, :delete_repo, :fix_confirm)}
 
   defp on_key(:fix_confirm, %Event.Key{code: code}, state) do
     :ok = ExRatatui.text_input_handle_key(state.fix.confirm, code)
@@ -241,6 +265,10 @@ defmodule Sfumato.TUI.App do
   defp on_key(screen, %Event.Key{code: "c"}, %{findings: [_ | _]} = state)
        when screen in @nav_screens,
        do: {:noreply, open_fix(state)}
+
+  defp on_key(screen, %Event.Key{code: "r"}, %{findings: [_ | _]} = state)
+       when screen in @nav_screens,
+       do: {:noreply, open_recreate(state)}
 
   # Résultats -> dépôts de la fuite sélectionnée
   defp on_key(:results, %Event.Key{code: "esc"}, state), do: {:noreply, %{state | screen: :home}}
@@ -340,30 +368,87 @@ defmodule Sfumato.TUI.App do
   defp open_fix(%{profile: %{"id" => id, "login" => login}} = state) do
     case Remediation.fix_plan(state.findings, login) do
       %{repos: []} ->
-        %{state | notice: {:error, "Aucun de tes dépôts n'est concerné : rien à corriger ici."}}
-
-      plan ->
-        fix = %{
-          plan: plan,
-          all_repos: plan.repos,
-          chosen: MapSet.new(plan.repos),
-          cursor: 0,
-          counts: commit_counts(state.findings, plan),
-          login: login,
-          noreply: Remediation.noreply_email(id, login),
-          # Créé ici (événement), jamais dans render/2.
-          confirm: ExRatatui.text_input_new(),
-          backup_root: nil,
-          status: %{},
-          running: false
+        %{
+          state
+          | notice:
+              {:error,
+               "Rien à réécrire dans tes branches. Restent des PR ou anciens commits ? Touche r."}
         }
 
+      plan ->
+        fix = new_fix(:rewrite, plan, login, id, commit_counts(state.findings, plan))
         %{state | screen: :fix_select, fix: fix}
     end
   end
 
   defp open_fix(state),
     do: %{state | notice: {:error, "Profil GitHub inconnu : relance un scan."}}
+
+  # Recréation : efface aussi les PR et anciens commits encore servis.
+  defp open_recreate(%{profile: %{"id" => id, "login" => login}} = state) do
+    case Remediation.recreate_plan(state.findings, login) do
+      %{repos: []} ->
+        %{state | notice: {:error, "Aucun de tes dépôts n'est concerné : rien à recréer."}}
+
+      plan ->
+        # La liste reste vide le temps de vérifier quels dépôts sont publics.
+        fix = %{
+          new_fix(:recreate, plan, login, id, plan.counts)
+          | all_repos: [],
+            chosen: MapSet.new(),
+            visibility: :checking
+        }
+
+        check_visibility(plan.repos)
+        check_scopes(%{state | screen: :fix_select, fix: fix})
+    end
+  end
+
+  defp open_recreate(state), do: open_fix(state)
+
+  # Seuls les dépôts publics exposent leurs commits : un dépôt privé n'est
+  # pas proposé à la recréation.
+  defp check_visibility(repos) do
+    parent = self()
+
+    Task.start(fn ->
+      visibility =
+        Map.new(repos, fn repo ->
+          case Client.get("/repos/#{repo}") do
+            {:ok, %{"private" => false}} -> {repo, :public}
+            {:ok, %{"private" => true}} -> {repo, :private}
+            _ -> {repo, :unknown}
+          end
+        end)
+
+      send(parent, {:visibility, visibility})
+    end)
+  end
+
+  # `mode` : :rewrite (réécriture et push forcé) ou :recreate.
+  defp new_fix(mode, plan, login, id, counts) do
+    %{
+      mode: mode,
+      plan: plan,
+      all_repos: plan.repos,
+      chosen: MapSet.new(plan.repos),
+      cursor: 0,
+      counts: counts,
+      login: login,
+      noreply: Remediation.noreply_email(id, login),
+      # Créé ici (événement), jamais dans render/2.
+      confirm: ExRatatui.text_input_new(),
+      # Droit delete_repo (recréation) : :checking, :ok, :missing,
+      # :unknown (jeton fine-grained) ou {:error, message}.
+      scope: nil,
+      # Recréation : :checking, puis nombre de dépôts écartés (privés ou
+      # introuvables).
+      visibility: nil,
+      backup_root: nil,
+      status: %{},
+      running: false
+    }
+  end
 
   defp toggle(set, item),
     do: if(MapSet.member?(set, item), do: MapSet.delete(set, item), else: MapSet.put(set, item))
@@ -401,10 +486,20 @@ defmodule Sfumato.TUI.App do
   defp confirm_fix(%{fix: fix} = state) do
     typed = fix.confirm |> ExRatatui.text_input_get_value() |> String.trim()
 
-    if String.downcase(typed) == String.downcase(fix.login) do
-      start_fix(state)
-    else
-      %{state | notice: {:error, "Tape exactement « #{fix.login} » pour confirmer."}}
+    cond do
+      String.downcase(typed) != String.downcase(fix.login) ->
+        %{state | notice: {:error, "Tape exactement « #{fix.login} » pour confirmer."}}
+
+      fix.mode == :recreate and fix.scope == :checking ->
+        %{state | notice: {:error, "Vérification du droit delete_repo en cours, réessaie."}}
+
+      # Sans ce droit, chaque ancien dépôt resterait en privé à supprimer
+      # à la main : autant l'ajouter d'abord.
+      fix.mode == :recreate and fix.scope == :missing ->
+        %{state | notice: {:error, "Droit delete_repo manquant : Tab pour l'ajouter."}}
+
+      true ->
+        start_fix(state)
     end
   end
 
@@ -427,18 +522,33 @@ defmodule Sfumato.TUI.App do
   end
 
   defp run_fix(%{fix: fix} = state, backup_root) do
-    %{emails: emails, repos: repos} = fix.plan
+    %{emails: emails, repos: repos} = plan = fix.plan
     noreply = fix.noreply
     parent = self()
+
+    runner =
+      case fix.mode do
+        :rewrite ->
+          fn repo, notify ->
+            Rewriter.run(repo, emails, noreply, backup_root: backup_root, notify: notify)
+          end
+
+        :recreate ->
+          fn repo, notify ->
+            Recreator.run(repo, emails, noreply,
+              backup_root: backup_root,
+              notify: notify,
+              old_shas: Map.get(plan.old_shas, repo, [])
+            )
+          end
+      end
 
     # Un dépôt à la fois : les erreurs restent lisibles et GitHub n'est pas
     # sollicité en parallèle.
     {:ok, task} =
       Task.start(fn ->
         try do
-          fix_repos(repos, parent, fn repo, notify ->
-            Rewriter.run(repo, emails, noreply, backup_root: backup_root, notify: notify)
-          end)
+          fix_repos(repos, parent, runner)
         after
           # Quoi qu'il arrive, l'écran sort de « en cours ».
           send(parent, :fix_done)
@@ -533,15 +643,59 @@ defmodule Sfumato.TUI.App do
   end
 
   def handle_info({port, {:exit_status, status}}, %{login: %{port: port} = login} = state) do
-    if status == 0 do
-      Client.reset()
-      check_auth()
-      {:noreply, %{state | screen: :home, login: nil, notice: {:ok, "Connecté à GitHub."}}}
-    else
-      reason = login.output |> String.split("\n", trim: true) |> List.last("code #{status}")
+    state = %{state | screen: login.return, login: nil}
 
-      {:noreply,
-       %{state | screen: :home, login: nil, notice: {:error, "Connexion échouée : #{reason}"}}}
+    cond do
+      status == 0 and login.mode == :delete_repo ->
+        Client.reset()
+        {:noreply, check_scopes(%{state | notice: {:ok, "Droit delete_repo ajouté."}})}
+
+      status == 0 ->
+        Client.reset()
+        check_auth()
+        {:noreply, %{state | notice: {:ok, "Connecté à GitHub."}}}
+
+      true ->
+        reason = login.output |> String.split("\n", trim: true) |> List.last("code #{status}")
+
+        message =
+          if login.mode == :delete_repo,
+            do: "Échec (#{reason}). Lance dans un terminal : #{GhLogin.command(:delete_repo)}",
+            else: "Connexion échouée : #{reason}"
+
+        {:noreply, %{state | notice: {:error, message}}}
+    end
+  end
+
+  def handle_info({:scopes, result}, %{fix: %{mode: :recreate} = fix} = state),
+    do: {:noreply, %{state | fix: %{fix | scope: scope_status(result)}}}
+
+  def handle_info(
+        {:visibility, visibility},
+        %{screen: :fix_select, fix: %{mode: :recreate, visibility: :checking} = fix} = state
+      ) do
+    case Remediation.exposed_repos(fix.plan.repos, visibility) do
+      [] ->
+        {:noreply,
+         %{
+           state
+           | screen: :results,
+             fix: nil,
+             notice: {:ok, "Aucun dépôt public exposé : les dépôts privés ne sont pas visibles."}
+         }}
+
+      repos ->
+        hidden = length(fix.plan.repos) - length(repos)
+
+        fix = %{
+          fix
+          | all_repos: repos,
+            chosen: MapSet.new(repos),
+            cursor: 0,
+            visibility: hidden
+        }
+
+        {:noreply, %{state | fix: fix}}
     end
   end
 
@@ -674,7 +828,12 @@ defmodule Sfumato.TUI.App do
       et servira aussi à la CLI gh. Pour le retirer : gh auth logout.
     """
 
-    [{%Paragraph{text: text, block: block(" Connexion à GitHub ", :cyan)}, body}]
+    title =
+      if login.mode == :delete_repo,
+        do: " Ajout du droit delete_repo (recréation des dépôts) ",
+        else: " Connexion à GitHub "
+
+    [{%Paragraph{text: text, block: block(title, :cyan)}, body}]
   end
 
   defp body_widgets(%{screen: :scanning} = state, body) do
@@ -737,9 +896,25 @@ defmodule Sfumato.TUI.App do
   end
 
   # Correction automatique : choix des dépôts
+  defp body_widgets(%{screen: :fix_select, fix: %{visibility: :checking}}, body) do
+    [
+      {%Paragraph{
+         text: "\n  Vérification des dépôts exposés (publics)…",
+         style: %Style{fg: :yellow},
+         block: block(" Dépôts à recréer ", :red)
+       }, body}
+    ]
+  end
+
   defp body_widgets(%{screen: :fix_select, fix: fix}, body) do
     total = length(fix.all_repos)
     count = MapSet.size(fix.chosen)
+
+    hidden =
+      case fix.visibility do
+        n when is_integer(n) and n > 0 -> "· #{n} privé(s) ignoré(s) "
+        _ -> ""
+      end
 
     items =
       Enum.map(fix.all_repos, fn repo ->
@@ -754,7 +929,12 @@ defmodule Sfumato.TUI.App do
          selected: fix.cursor,
          highlight_style: %Style{modifiers: [:bold, :reversed]},
          scroll_padding: 2,
-         block: block(" Dépôts à corriger : #{count}/#{total} sélectionné(s) ", :red)
+         block:
+           block(
+             " Dépôts à #{if fix.mode == :recreate, do: "recréer", else: "corriger"} : " <>
+               "#{count}/#{total} sélectionné(s) #{hidden}",
+             :red
+           )
        }, body}
     ]
   end
@@ -765,26 +945,13 @@ defmodule Sfumato.TUI.App do
     repos = Enum.map_join(fix.plan.repos, "\n", &"    #{&1}")
     emails = Enum.map_join(fix.plan.emails, "\n", &"    #{&1}")
 
-    text = """
-
-      Pour chacun de ces #{length(fix.plan.repos)} dépôt(s) :
-    #{repos}
-
-      1. sauvegarde complète (clone mirror) dans sfumato-backups/ ;
-      2. réécriture des commits (auteur et committer) qui utilisent :
-    #{emails}
-         -> #{fix.noreply}
-      3. push forcé de toutes les branches et tags sur GitHub.
-
-      Les SHA changent : les autres clones devront re-cloner, les commits
-      signés perdent leur signature. Les PR et les anciens SHA gardent
-      l'ancien email tant que le support GitHub ne les a pas purgés.
-      Les dépôts au-delà de la limite du scan ne sont pas traités.
-    """
+    {text, title} =
+      if fix.mode == :recreate,
+        do: {recreate_text(fix, repos, emails), " Recréation des dépôts "},
+        else: {rewrite_text(fix, repos, emails), " Correction automatique "}
 
     [
-      {%Paragraph{text: text, wrap: true, block: block(" Correction automatique ", :red)},
-       text_rect},
+      {%Paragraph{text: text, wrap: true, block: block(title, :red)}, text_rect},
       {%TextInput{
          state: fix.confirm,
          placeholder: "Tape « #{fix.login} » pour confirmer…",
@@ -850,6 +1017,62 @@ defmodule Sfumato.TUI.App do
       list(Enum.map(occs, &commit_line/1), state.commit_selected, " #{repo} (#{length(occs)}) "),
       detail(commit_text(current_commit(state)), " Commit ")
     )
+  end
+
+  defp recreate_text(fix, repos, emails) do
+    """
+
+      Pour chacun de ces #{length(fix.plan.repos)} dépôt(s) :
+    #{repos}
+
+      1. sauvegarde complète (dépôt, PR et wiki) dans sfumato-backups/ ;
+      2. réécriture des commits qui utilisent :
+    #{emails}
+         -> #{fix.noreply}
+      3. l'ancien dépôt est renommé <nom>#{Recreator.suffix()} ; un nouveau dépôt,
+         au nom d'origine et avec les mêmes réglages, reçoit l'historique corrigé ;
+      4. migration : issues (transférées avec leurs commentaires), PR (recréées
+         si ouvertes, sinon archivées en issues fermées), releases et leurs
+         fichiers, labels, milestones, collaborateurs, wiki ;
+      5. suppression de l'ancien dépôt : ses anciens commits et ses PR ne sont
+         plus servis par GitHub. Si la migration est incomplète, il est gardé
+         en privé et rien n'est supprimé.
+
+      Perdus : étoiles, watchers. À refaire : webhooks, secrets, protections de
+      branches, Pages (liste dans le rapport). Un dépôt public avec des forks
+      est refusé : les forks garderaient les anciens commits.
+
+      Droit delete_repo : #{scope_label(fix.scope)}
+    """
+  end
+
+  defp scope_label(:checking), do: "vérification…"
+  defp scope_label(:ok), do: "OK"
+  defp scope_label(:missing), do: "MANQUANT (Tab pour l'ajouter via gh)"
+
+  defp scope_label(:unknown),
+    do: "inconnu (jeton fine-grained : il faut « Administration : write »)"
+
+  defp scope_label({:error, message}), do: "non vérifiable (#{message})"
+  defp scope_label(_), do: "?"
+
+  defp rewrite_text(fix, repos, emails) do
+    """
+
+      Pour chacun de ces #{length(fix.plan.repos)} dépôt(s) :
+    #{repos}
+
+      1. sauvegarde complète (clone mirror) dans sfumato-backups/ ;
+      2. réécriture des commits (auteur et committer) qui utilisent :
+    #{emails}
+         -> #{fix.noreply}
+      3. push forcé de toutes les branches et tags sur GitHub.
+
+      Les SHA changent : les autres clones devront re-cloner, les commits
+      signés perdent leur signature. Les PR et les anciens SHA gardent
+      l'ancien email : la touche r (recréation) les efface pour de bon.
+      Les dépôts au-delà de la limite du scan ne sont pas traités.
+    """
   end
 
   defp split_view(body, left, right) do
@@ -937,9 +1160,17 @@ defmodule Sfumato.TUI.App do
 
     count = fn pred -> Enum.count(statuses, pred) end
 
+    outcome =
+      if fix.mode == :recreate,
+        do:
+          "#{count.(&match?({:ok, %{deleted: true}}, &1))} recréé(s) · " <>
+            "#{count.(&match?({:ok, %{deleted: false}}, &1))} à finir (voir le rapport) · ",
+        else:
+          "#{count.(&(&1 == {:ok, :rewritten}))} réécrit(s) · " <>
+            "#{count.(&(&1 == {:ok, :unchanged}))} inchangé(s) · "
+
     tally =
-      "#{count.(&(&1 == {:ok, :rewritten}))} réécrit(s) · " <>
-        "#{count.(&(&1 == {:ok, :unchanged}))} inchangé(s) · " <>
+      outcome <>
         "#{count.(&match?({:error, _, _}, &1))} échec(s)" <>
         case count.(&(&1 == :skipped)) do
           0 -> ""
@@ -951,7 +1182,8 @@ defmodule Sfumato.TUI.App do
     status =
       cond do
         not fix.running ->
-          "  Terminé en #{elapsed}. Sauvegardes : #{fix.backup_root}\n" <>
+          "  Terminé en #{elapsed}. Sauvegardes#{if fix.mode == :recreate, do: " et rapports"} : " <>
+            "#{fix.backup_root}\n" <>
             "  Relance un scan pour vérifier."
 
         fix.stopping ->
@@ -973,6 +1205,12 @@ defmodule Sfumato.TUI.App do
   defp step_label(:backup), do: "sauvegarde"
   defp step_label(:rewrite), do: "réécriture"
   defp step_label(:push), do: "push forcé"
+  defp step_label(:inspect), do: "vérifications"
+  defp step_label(:rename), do: "renommage de l'ancien dépôt"
+  defp step_label(:create), do: "création du nouveau dépôt"
+  defp step_label(:migrate), do: "migration issues, PR, releases"
+  defp step_label(:delete), do: "suppression de l'ancien dépôt"
+  defp step_label(:verify), do: "vérification des anciens commits"
   defp step_label(_), do: "démarrage"
 
   defp duration(ms) do
@@ -982,17 +1220,26 @@ defmodule Sfumato.TUI.App do
 
   defp fix_line(repo, :skipped), do: "  -  #{repo}  non traité (arrêt demandé)"
   defp fix_line(repo, :pending), do: "  ·  #{repo}  en attente"
-  defp fix_line(repo, {:running, :backup}), do: "  …  #{repo}  sauvegarde"
-  defp fix_line(repo, {:running, :rewrite}), do: "  …  #{repo}  réécriture"
-  defp fix_line(repo, {:running, :push}), do: "  …  #{repo}  push forcé"
+  defp fix_line(repo, {:running, step}), do: "  …  #{repo}  #{step_label(step)}"
   defp fix_line(repo, {:ok, :rewritten}), do: "  ✓  #{repo}  réécrit et poussé"
   defp fix_line(repo, {:ok, :unchanged}), do: "  =  #{repo}  rien à changer"
+
+  defp fix_line(repo, {:ok, %{deleted: true} = report}),
+    do: "  ✓  #{repo}  recréé, anciens commits effacés#{report_hint(report)}"
+
+  defp fix_line(repo, {:ok, %{deleted: false} = report}),
+    do: "  !  #{repo}  recréé, ancien gardé en privé#{report_hint(report)}"
 
   defp fix_line(repo, {:error, step, out}) do
     # Les dernières lignes de git portent la cause (ex. : branche protégée).
     reason = out |> String.split("\n", trim: true) |> Enum.take(-2) |> Enum.join(" / ")
     "  ✗  #{repo}  échec (#{step}) : #{reason}"
   end
+
+  defp report_hint(%{problems: [], report_path: path}), do: " · rapport : #{path}"
+
+  defp report_hint(%{problems: problems, report_path: path}),
+    do: " · #{length(problems)} problème(s), voir #{path}"
 
   defp owned?(state, repo), do: Remediation.owned?(repo, target_login(state))
 
@@ -1013,12 +1260,12 @@ defmodule Sfumato.TUI.App do
         "  Correction : touche c (automatique, avec sauvegarde), ou m pour\n" <>
           "  un mailmap à utiliser avec git filter-repo.\n" <>
           "  Les commits marqués [PR] ou [ancien] ne sont pas réécrivables :\n" <>
-          "  seul le support GitHub peut les purger."
+          "  touche r pour recréer le dépôt et les effacer pour de bon."
 
       true ->
         "  Commits marqués [PR] (refs/pull en lecture seule) ou [ancien]\n" <>
-          "  (remplacés mais encore servis par SHA) : seul le support GitHub\n" <>
-          "  peut les purger (formulaire « Remove sensitive data »)."
+          "  (remplacés mais encore servis par SHA) : touche r pour recréer le\n" <>
+          "  dépôt (issues, PR et releases migrées, ancien dépôt supprimé)."
     end
   end
 
@@ -1072,18 +1319,22 @@ defmodule Sfumato.TUI.App do
   defp footer_text(%{screen: :results, findings: []}), do: "Esc retour · q quitter"
 
   defp footer_text(%{screen: :results}),
-    do: "↑/↓ · Entrée dépôts · c corriger · m mailmap · v couverture · Esc retour · q quitter"
+    do:
+      "↑/↓ · Entrée dépôts · c corriger · r recréer · m mailmap · v couverture · Esc retour · q quitter"
 
   defp footer_text(%{screen: :coverage}), do: "Esc retour · q quitter"
 
   defp footer_text(%{screen: :repos}),
-    do: "↑/↓ naviguer · Entrée commits · c corriger · m mailmap · Esc retour · q quitter"
+    do: "↑/↓ · Entrée commits · c corriger · r recréer · m mailmap · Esc retour · q quitter"
 
   defp footer_text(%{screen: :commits}),
-    do: "↑/↓ naviguer · o navigateur · c corriger · m mailmap · Esc retour · q quitter"
+    do: "↑/↓ · o navigateur · c corriger · r recréer · m mailmap · Esc retour · q quitter"
 
   defp footer_text(%{screen: :fix_select}),
     do: "↑/↓ naviguer · Espace cocher · a tout (dé)cocher · Entrée continuer · Esc annuler"
+
+  defp footer_text(%{screen: :fix_confirm, fix: %{mode: :recreate}}),
+    do: "Entrée confirmer · Tab ajouter le droit delete_repo · Esc retour au choix des dépôts"
 
   defp footer_text(%{screen: :fix_confirm}),
     do: "Entrée confirmer · Esc retour au choix des dépôts"

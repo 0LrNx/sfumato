@@ -92,6 +92,59 @@ defmodule Sfumato.Remediation do
     %{emails: Enum.map(mine, & &1.subject), repos: Enum.sort(repos)}
   end
 
+  @doc """
+  Ce que la recréation va traiter : les dépôts de `login` où un email
+  exposé apparaît encore, sous quelque forme que ce soit (historique, PR,
+  anciens commits, wiki : le wiki est recréé avec son dépôt), les emails à
+  remplacer et, par dépôt, les SHA à vérifier introuvables après coup.
+  Les gists ne sont pas concernés.
+  """
+  @spec recreate_plan([Finding.t()], String.t()) :: %{
+          emails: [String.t()],
+          repos: [String.t()],
+          old_shas: %{String.t() => [String.t()]},
+          counts: %{String.t() => non_neg_integer()}
+        }
+  def recreate_plan(findings, login) do
+    {mine, _unsure} = split_emails(findings)
+    stale = Enum.filter(findings, &(&1.check == :stale_commits and is_binary(&1.subject)))
+
+    occurrences =
+      for f <- mine ++ stale,
+          occ <- f.occurrences,
+          Repo.kind(occ.repo) in [:repo, :wiki],
+          owned?(occ.repo, login),
+          do: {String.replace_suffix(occ.repo, ".wiki", ""), occ}
+
+    old_shas =
+      occurrences
+      |> Enum.filter(fn {_repo, occ} -> Repo.kind(occ.repo) == :repo end)
+      |> Enum.group_by(&elem(&1, 0), fn {_repo, occ} -> occ.sha end)
+      |> Map.new(fn {repo, shas} -> {repo, Enum.uniq(shas)} end)
+
+    %{
+      emails: (mine ++ stale) |> Enum.map(& &1.subject) |> Enum.uniq(),
+      repos: occurrences |> Enum.map(&elem(&1, 0)) |> Enum.uniq() |> Enum.sort(),
+      old_shas: old_shas,
+      # Commits exposés par dépôt, wiki compris.
+      counts:
+        occurrences
+        |> Enum.uniq_by(fn {repo, occ} -> {repo, occ.repo, occ.sha} end)
+        |> Enum.frequencies_by(&elem(&1, 0))
+    }
+  end
+
+  @doc """
+  Dépôts réellement exposés : publics. Un dépôt privé n'est visible que de
+  ses collaborateurs, le recréer n'apporte rien. `visibility` associe
+  chaque dépôt à `:public`, `:private` ou `:unknown` (introuvable, erreur) ;
+  seuls les publics sont gardés.
+  """
+  @spec exposed_repos([String.t()], %{String.t() => :public | :private | :unknown}) ::
+          [String.t()]
+  def exposed_repos(repos, visibility),
+    do: Enum.filter(repos, &(Map.get(visibility, &1) == :public))
+
   # {emails à l'utilisateur, emails vus seulement comme committer}
   defp split_emails(findings) do
     findings

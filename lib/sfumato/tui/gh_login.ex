@@ -9,11 +9,22 @@ defmodule Sfumato.TUI.GhLogin do
   du TUI, qui reçoit sa sortie et son code de retour en messages.
   """
 
-  @args ~w(auth login --web --hostname github.com --git-protocol https --skip-ssh-key)
+  @args %{
+    login: ~w(auth login --web --hostname github.com --git-protocol https --skip-ssh-key),
+    # Ajoute au jeton le droit de supprimer un dépôt (recréation).
+    delete_repo: ~w(auth refresh --hostname github.com --scopes delete_repo)
+  }
 
-  @doc "Lance `gh auth login` ; le port envoie ses messages à l'appelant."
-  @spec start() :: {:ok, port()} | {:error, :gh_missing}
-  def start do
+  @doc "Commande équivalente, à lancer soi-même si gh refuse de tourner ici."
+  @spec command(:login | :delete_repo) :: String.t()
+  def command(mode), do: Enum.join(["gh" | @args[mode]], " ")
+
+  @doc """
+  Lance `gh auth login` (`:login`) ou l'ajout du droit `delete_repo`
+  (`:delete_repo`) ; le port envoie ses messages à l'appelant.
+  """
+  @spec start(:login | :delete_repo) :: {:ok, port()} | {:error, :gh_missing}
+  def start(mode \\ :login) do
     case System.find_executable("gh") do
       nil ->
         {:error, :gh_missing}
@@ -25,7 +36,7 @@ defmodule Sfumato.TUI.GhLogin do
             :exit_status,
             :stderr_to_stdout,
             :hide,
-            args: @args
+            args: @args[mode]
           ])
 
         {:ok, port}

@@ -128,8 +128,10 @@ defmodule Sfumato.Checks.StaleCommits do
         "#{length(occurrences)} ancien(s) commit(s), remplacé(s) lors d'une correction, " <>
           "restent accessibles sur GitHub par leur SHA (liens partagés, PR, caches).",
       fix:
-        "Seul le support GitHub peut les purger : formulaire « Remove sensitive data » " <>
-          "(support.github.com), en joignant les SHA listés ici.",
+        "Touche r : recréer le dépôt (sauvegarde, historique corrigé, issues, PR et " <>
+          "releases migrées, puis suppression de l'ancien) efface ces commits pour de bon. " <>
+          "Impossible si le dépôt a des forks publics : formulaire « Remove sensitive " <>
+          "data » du support GitHub, avec les SHA listés ici.",
       occurrences: Enum.sort_by(occurrences, &(&1.date || ""), :desc)
     }
   end

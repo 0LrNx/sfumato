@@ -17,6 +17,16 @@ defmodule Sfumato.Checks.EmailsTest do
 
   defp known(emails), do: MapSet.new(emails)
 
+  describe "drop_cloned/2" do
+    test "écarte les résultats de l'API des dépôts clonés (casse ignorée)" do
+      stale = Emails.from_api(api_commit("moi@example.com"), "Moi/Projet")
+      external = Emails.from_api(api_commit("moi@example.com"), "autre/lib")
+
+      assert Emails.drop_cloned([stale, external], MapSet.new(["moi/projet"])) ==
+               {[external], 1}
+    end
+  end
+
   describe "extract_occurrences/2" do
     test "garde le dépôt, le commit, le rôle et l'emplacement" do
       records = [Emails.from_api(api_commit("Moi@Example.com", "ci@example.org"), "moi/projet")]

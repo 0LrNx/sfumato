@@ -62,6 +62,53 @@ defmodule Sfumato.RemediationTest do
              %{emails: ["moi@example.com"], repos: ["Moi/b", "moi/a"]}
   end
 
+  test "le plan de recréation couvre PR, anciens commits et wikis de l'utilisateur" do
+    occ = fn repo, sha, location ->
+      %{
+        repo: repo,
+        sha: sha,
+        url: nil,
+        date: nil,
+        message: "",
+        roles: [:author],
+        location: location
+      }
+    end
+
+    emails = %{
+      finding("moi@example.com", [:author])
+      | occurrences: [
+          occ.("moi/a", "1", :pull_request),
+          occ.("moi/b.wiki", "2", :history),
+          occ.("gist:moi/123", "3", :history),
+          occ.("autre/c", "4", :history)
+        ]
+    }
+
+    stale = %Finding{
+      check: :stale_commits,
+      severity: :high,
+      title: "Email encore servi",
+      subject: "ancien@example.com",
+      occurrences: [occ.("moi/a", "5", :stale)]
+    }
+
+    assert Remediation.recreate_plan([emails, stale], "moi") == %{
+             emails: ["moi@example.com", "ancien@example.com"],
+             repos: ["moi/a", "moi/b"],
+             old_shas: %{"moi/a" => ["1", "5"]},
+             counts: %{"moi/a" => 2, "moi/b" => 1}
+           }
+  end
+
+  test "seuls les dépôts publics sont proposés à la recréation" do
+    visibility = %{"moi/a" => :public, "moi/b" => :private, "moi/c" => :unknown}
+
+    assert Remediation.exposed_repos(["moi/a", "moi/b", "moi/c", "moi/d"], visibility) == [
+             "moi/a"
+           ]
+  end
+
   test "les commandes poussent branches et tags sans --mirror" do
     cmds = Remediation.repo_commands("moi/projet", "C:\\tmp\\mailmap.txt")
 

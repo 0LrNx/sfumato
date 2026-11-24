@@ -37,14 +37,28 @@ defmodule Sfumato.Checks.Emails do
       cov = %{notes: [], problems: []}
 
       {api, linked, cov} = api_sources(login, cov)
-      {git, cov} = git_sources(login, cov)
+      {git, cloned, cov} = git_sources(login, cov)
 
       manifests = Backups.resolved_manifests(login, [login, profile["name"]])
       known = known_emails(linked, git, profile, manifests)
       {searched, cov} = email_search(known, cov)
 
+      # Les dépôts clonés font foi : l'index de recherche garde les anciens
+      # SHA d'un historique réécrit (signalés par le check StaleCommits).
+      {remote, dropped} = drop_cloned(api ++ searched, cloned)
+
+      cov =
+        if dropped > 0,
+          do:
+            note(
+              cov,
+              "#{dropped} résultat(s) de recherche ignoré(s) dans des dépôts clonés " <>
+                "(l'historique git fait foi ; anciens commits réécrits : check dédié)"
+            ),
+          else: cov
+
       findings =
-        (git ++ api ++ searched)
+        (git ++ remote)
         |> extract_occurrences(known)
         |> Enum.group_by(&elem(&1, 0), &elem(&1, 1))
         |> Enum.map(&to_finding(&1, login))
@@ -72,6 +86,21 @@ defmodule Sfumato.Checks.Emails do
       |> Enum.map(fn {email, roles} -> {email, occurrence(r, roles)} end)
     end)
     |> Enum.uniq_by(fn {email, occ} -> {email, occ.repo, occ.sha} end)
+  end
+
+  @doc """
+  Écarte les commits venus de l'API (recherche, events) dont le dépôt a été
+  cloné : son historique git est complet et à jour, alors que l'index de
+  recherche de GitHub garde les anciens SHA d'un historique réécrit, qui
+  apparaîtraient comme encore à corriger. `cloned` contient les identifiants
+  de dépôts en minuscules. Renvoie `{gardés, nombre écartés}`.
+  """
+  @spec drop_cloned([map()], MapSet.t()) :: {[map()], non_neg_integer()}
+  def drop_cloned(records, cloned) do
+    {dropped, kept} =
+      Enum.split_with(records, &MapSet.member?(cloned, String.downcase(&1.repo || "")))
+
+    {kept, length(dropped)}
   end
 
   @doc """
@@ -262,20 +291,20 @@ defmodule Sfumato.Checks.Emails do
       )
       |> Enum.zip(targets)
 
-    {records, cov, scanned} =
-      Enum.reduce(results, {[], cov, %{repo: 0, wiki: 0, gist: 0}}, fn
-        {{:ok, {:ok, commits}}, id}, {acc, cov, n} ->
+    {records, cov, scanned, cloned} =
+      Enum.reduce(results, {[], cov, %{repo: 0, wiki: 0, gist: 0}, MapSet.new()}, fn
+        {{:ok, {:ok, commits}}, id}, {acc, cov, n, cloned} ->
           {acc ++ Enum.map(commits, &from_git(&1, id)), cov,
-           Map.update!(n, Repo.kind(id), &(&1 + 1))}
+           Map.update!(n, Repo.kind(id), &(&1 + 1)), MapSet.put(cloned, String.downcase(id))}
 
-        {{:ok, {:error, out}}, id}, {acc, cov, n} ->
+        {{:ok, {:error, out}}, id}, {acc, cov, n, cloned} ->
           # Un wiki activé mais jamais créé n'existe pas côté git.
           if Repo.kind(id) == :wiki and out =~ ~r/not found/i,
-            do: {acc, cov, n},
-            else: {acc, problem(cov, "#{id} : clone impossible (#{last_line(out)})"), n}
+            do: {acc, cov, n, cloned},
+            else: {acc, problem(cov, "#{id} : clone impossible (#{last_line(out)})"), n, cloned}
 
-        {{:exit, _}, id}, {acc, cov, n} ->
-          {acc, problem(cov, "#{id} : clone trop long, abandonné"), n}
+        {{:exit, _}, id}, {acc, cov, n, cloned} ->
+          {acc, problem(cov, "#{id} : clone trop long, abandonné"), n, cloned}
       end)
 
     cov =
@@ -286,7 +315,7 @@ defmodule Sfumato.Checks.Emails do
           "#{length(records)} commit(s)"
       )
 
-    {records, cov}
+    {records, cloned, cov}
   end
 
   defp list(cov, path, params, label) do

@@ -13,6 +13,70 @@ defmodule Sfumato.GitHub.Client do
   end
 
   @doc """
+  Écritures (corps JSON). Une erreur de l'API renvoie
+  `{:error, {:http, status, message}}` : le message de GitHub explique
+  souvent la cause (nom déjà pris, droit manquant…).
+  """
+  @spec post(String.t(), map()) :: {:ok, term()} | {:error, term()}
+  def post(path, body), do: write(:post, path, json: body)
+
+  @spec patch(String.t(), map()) :: {:ok, term()} | {:error, term()}
+  def patch(path, body), do: write(:patch, path, json: body)
+
+  @spec put(String.t(), map()) :: {:ok, term()} | {:error, term()}
+  def put(path, body), do: write(:put, path, json: body)
+
+  @spec delete(String.t()) :: {:ok, term()} | {:error, term()}
+  def delete(path), do: write(:delete, path, [])
+
+  @doc "Requête GraphQL. Les erreurs GraphQL deviennent `{:error, message}`."
+  @spec graphql(String.t(), map()) :: {:ok, map()} | {:error, term()}
+  def graphql(query, variables) do
+    case post("/graphql", %{query: query, variables: variables}) do
+      {:ok, %{"errors" => [%{"message" => message} | _]}} -> {:error, message}
+      {:ok, %{"data" => data}} -> {:ok, data}
+      {:ok, other} -> {:error, "réponse GraphQL inattendue : #{inspect(other)}"}
+      error -> error
+    end
+  end
+
+  @doc "Contenu binaire d'un asset de release (suit la redirection vers le stockage)."
+  @spec download_asset(String.t(), integer()) :: {:ok, binary()} | {:error, term()}
+  def download_asset(repo, asset_id) do
+    write(:get, "/repos/#{repo}/releases/assets/#{asset_id}",
+      headers: [accept: "application/octet-stream"],
+      decode_body: false
+    )
+  end
+
+  @doc "Envoie un asset sur une release (`upload_url` tel que renvoyé par l'API)."
+  @spec upload_asset(String.t(), String.t(), binary(), String.t()) ::
+          {:ok, term()} | {:error, term()}
+  def upload_asset(upload_url, name, content, content_type) do
+    url = String.replace(upload_url, ~r/\{.*\}$/, "")
+
+    write(:post, url,
+      params: [name: name],
+      body: content,
+      headers: [content_type: content_type || "application/octet-stream"]
+    )
+  end
+
+  @doc """
+  Scopes du jeton : liste pour un jeton OAuth classique (celui de `gh`),
+  `:unknown` pour un jeton fine-grained (ses droits ne sont pas annoncés).
+  """
+  @spec scopes() :: {:ok, [String.t()] | :unknown} | {:error, term()}
+  def scopes do
+    with {:ok, resp} <- request("/user", []) do
+      case Req.Response.get_header(resp, "x-oauth-scopes") do
+        [value | _] -> {:ok, value |> String.split(",", trim: true) |> Enum.map(&String.trim/1)}
+        [] -> {:ok, :unknown}
+      end
+    end
+  end
+
+  @doc """
   Suit la pagination (en-tête `link`) et concatène les pages.
 
   Options : `:items` (clé de la liste dans la réponse, ex. `"items"` pour la
@@ -142,16 +206,10 @@ defmodule Sfumato.GitHub.Client do
         {:ok, %{resp | body: []}}
 
       {:ok, %Req.Response{status: status} = resp} when status in [403, 429] ->
-        case rate_limit_wait(resp.headers, resp.body, System.os_time(:second)) do
-          :not_rate_limited ->
-            {:error, {:http, status}}
-
-          {:wait, ms, _reset} when ms <= @max_wait_ms and attempt < @max_attempts ->
-            Process.sleep(ms)
-            request(url, params, attempt + 1)
-
-          {:wait, _ms, reset} ->
-            {:error, {:rate_limited, reset}}
+        case rate_limited(resp, attempt) do
+          :retry -> request(url, params, attempt + 1)
+          :refused -> {:error, {:http, status}}
+          error -> error
         end
 
       {:ok, %Req.Response{status: status}} ->
@@ -161,6 +219,63 @@ defmodule Sfumato.GitHub.Client do
         {:error, reason}
     end
   end
+
+  # Écritures et téléchargements : tout code 2xx est un succès.
+  defp write(method, url, opts, attempt \\ 1) do
+    case Req.request(new(), [method: method, url: url, retry: false] ++ opts) do
+      {:ok, %Req.Response{status: status, body: body}} when status in 200..299 ->
+        {:ok, body}
+
+      {:ok, %Req.Response{status: 404}} ->
+        {:error, :not_found}
+
+      {:ok, %Req.Response{status: status} = resp} when status in [403, 429] ->
+        case rate_limited(resp, attempt) do
+          :retry -> write(method, url, opts, attempt + 1)
+          :refused -> {:error, {:http, status, api_message(resp.body)}}
+          error -> error
+        end
+
+      {:ok, %Req.Response{status: status, body: body}} ->
+        {:error, {:http, status, api_message(body)}}
+
+      {:error, reason} ->
+        {:error, reason}
+    end
+  end
+
+  # :retry après attente, :refused si ce n'est pas une limite de débit.
+  defp rate_limited(resp, attempt) do
+    case rate_limit_wait(resp.headers, resp.body, System.os_time(:second)) do
+      :not_rate_limited ->
+        :refused
+
+      {:wait, ms, _reset} when ms <= @max_wait_ms and attempt < @max_attempts ->
+        Process.sleep(ms)
+        :retry
+
+      {:wait, _ms, reset} ->
+        {:error, {:rate_limited, reset}}
+    end
+  end
+
+  @doc false
+  def api_message(%{"message" => message} = body) do
+    details =
+      body
+      |> Map.get("errors", [])
+      |> List.wrap()
+      |> Enum.map(fn
+        %{"message" => m} -> m
+        %{"code" => c, "field" => f} -> "#{f} #{c}"
+        other -> inspect(other)
+      end)
+
+    Enum.join([message | details], " : ")
+  end
+
+  def api_message(body) when is_binary(body) and body != "", do: String.slice(body, 0, 200)
+  def api_message(_), do: ""
 
   @doc """
   Analyse une réponse 403/429 de GitHub : `{:wait, ms, reset}` si c'est une
@@ -211,6 +326,8 @@ defmodule Sfumato.GitHub.Client do
 
   def describe_error(:not_found), do: "introuvable"
   def describe_error({:http, status}), do: "erreur HTTP #{status}"
+  def describe_error({:http, status, ""}), do: "erreur HTTP #{status}"
+  def describe_error({:http, status, message}), do: "erreur HTTP #{status} (#{message})"
   def describe_error(reason) when is_binary(reason), do: reason
   def describe_error(reason), do: inspect(reason)
 

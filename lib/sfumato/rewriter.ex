@@ -42,7 +42,34 @@ defmodule Sfumato.Rewriter do
   def run(repo, emails, noreply, opts) do
     url = Keyword.get(opts, :remote_url, Repo.remote_url(repo))
     notify = Keyword.get(opts, :notify, fn _step -> :ok end)
-    auth = auth_env(Keyword.get_lazy(opts, :auth_env, &Client.git_auth_env/0))
+    auth = auth_env(opts)
+
+    with_rewritten(repo, emails, noreply, opts, fn work, changed? ->
+      if changed? do
+        notify.(:push)
+
+        case push(work, url, auth) do
+          :ok -> {:ok, :rewritten}
+          {:error, out} -> {:error, :push, out}
+        end
+      else
+        {:ok, :unchanged}
+      end
+    end)
+  end
+
+  @doc """
+  Sauvegarde `repo` (clone mirror complet, PR comprises, dans
+  `:backup_root`), réécrit une copie de travail, puis appelle
+  `fun.(dossier_de_travail, changé?)`. La copie de travail est supprimée
+  au retour. Mêmes options que `run/4`.
+  """
+  @spec with_rewritten(String.t(), [String.t()], String.t(), keyword(), (String.t(), boolean() ->
+                                                                           term())) :: term()
+  def with_rewritten(repo, emails, noreply, opts, fun) do
+    url = Keyword.get(opts, :remote_url, Repo.remote_url(repo))
+    notify = Keyword.get(opts, :notify, fn _step -> :ok end)
+    auth = auth_env(opts)
     backup = Backups.repo_dir(Keyword.fetch!(opts, :backup_root), repo)
     work = Path.join(System.tmp_dir!(), "sfumato-work-#{System.unique_integer([:positive])}")
 
@@ -51,18 +78,27 @@ defmodule Sfumato.Rewriter do
              step(notify, :backup, fn -> git(["clone", "--mirror", url, backup], nil, auth) end),
            :ok <- step(notify, :rewrite, fn -> git(["clone", "--mirror", backup, work]) end),
            {:ok, changed?} <- rewrite(work, emails, noreply) do
-        if changed?, do: push(notify, work, url, auth), else: {:ok, :unchanged}
+        fun.(work, changed?)
       end
     after
       File.rm_rf(work)
     end
   end
 
-  # Avec un jeton, aucune fenêtre du gestionnaire d'identifiants : elle
-  # pourrait s'ouvrir derrière VS Code et bloquer la correction sans qu'on
-  # la voie.
-  defp auth_env([]), do: []
-  defp auth_env(env), do: [{"GCM_INTERACTIVE", "never"} | env]
+  @doc """
+  Environnement git d'authentification pour les options données
+  (`:auth_env`, défaut : le jeton de sfumato).
+  """
+  @spec auth_env(keyword()) :: [{String.t(), String.t()}]
+  def auth_env(opts) do
+    case Keyword.get_lazy(opts, :auth_env, &Client.git_auth_env/0) do
+      [] -> []
+      # Avec un jeton, aucune fenêtre du gestionnaire d'identifiants : elle
+      # pourrait s'ouvrir derrière VS Code et bloquer la correction sans
+      # qu'on la voie.
+      env -> [{"GCM_INTERACTIVE", "never"} | env]
+    end
+  end
 
   @doc """
   Réécrit un flux `git fast-export` : dans les lignes `author`, `committer`
@@ -131,27 +167,19 @@ defmodule Sfumato.Rewriter do
     end
   end
 
-  defp push(notify, work, url, auth) do
-    notify.(:push)
-
+  @doc """
+  Push forcé des branches puis des tags de `work` vers `url`. Si le jeton
+  est refusé (ex. : fine-grained en lecture seule), retente avec le
+  gestionnaire d'identifiants habituel de git.
+  """
+  @spec push(String.t(), String.t(), [{String.t(), String.t()}]) :: :ok | {:error, String.t()}
+  def push(work, url, auth) do
     case push_refs(work, url, auth) do
-      :ok ->
-        {:ok, :rewritten}
-
-      # Jeton sans droit d'écriture (ex. : fine-grained en lecture seule) :
-      # on retente avec le gestionnaire d'identifiants habituel de git.
       {:error, out} when auth != [] ->
-        if auth_refused?(out) do
-          case push_refs(work, url, []) do
-            :ok -> {:ok, :rewritten}
-            {:error, out} -> {:error, :push, out}
-          end
-        else
-          {:error, :push, out}
-        end
+        if auth_refused?(out), do: push_refs(work, url, []), else: {:error, out}
 
-      {:error, out} ->
-        {:error, :push, out}
+      result ->
+        result
     end
   end
 
