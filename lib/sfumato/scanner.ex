@@ -13,6 +13,11 @@ defmodule Sfumato.Scanner do
   # Cloner l'historique de nombreux dépôts peut prendre du temps.
   @timeout :timer.minutes(20)
 
+  @doc """
+  Scanne `user`. Renvoie les findings triés par gravité décroissante et les
+  notes de couverture. Les problèmes de couverture deviennent un finding
+  `:coverage`.
+  """
   @spec run(String.t(), [module()]) :: {:ok, [Finding.t()], [String.t()]}
   def run(user, checks \\ @checks) do
     results =

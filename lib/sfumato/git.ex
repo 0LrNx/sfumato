@@ -55,8 +55,7 @@ defmodule Sfumato.Git do
     end
   end
 
-  @doc false
-  def parse(log, reachable) do
+  defp parse(log, reachable) do
     log
     |> String.split("\x1e", trim: true)
     |> Enum.map(&String.trim_leading(&1, "\n"))

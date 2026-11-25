@@ -7,25 +7,33 @@ defmodule Sfumato.GitHub.Client do
   complet n'y tient pas.
   """
 
+  @doc """
+  Lecture. Renvoie le corps décodé ; `{:error, :not_found}` sur 404, `{:ok, []}`
+  pour un dépôt vide (409). Sur une limite de débit courte, attend et
+  réessaie ; sinon `{:error, {:rate_limited, reset}}`.
+  """
   @spec get(String.t(), keyword()) :: {:ok, term()} | {:error, term()}
   def get(path, params \\ []) do
     with {:ok, %Req.Response{body: body}} <- request(path, params), do: {:ok, body}
   end
 
   @doc """
-  Écritures (corps JSON). Une erreur de l'API renvoie
-  `{:error, {:http, status, message}}` : le message de GitHub explique
+  Écriture (corps JSON). Tout code 2xx est un succès. Une erreur de l'API
+  renvoie `{:error, {:http, status, message}}` : le message de GitHub donne
   souvent la cause (nom déjà pris, droit manquant…).
   """
   @spec post(String.t(), map()) :: {:ok, term()} | {:error, term()}
   def post(path, body), do: write(:post, path, json: body)
 
+  @doc "Comme `post/2`."
   @spec patch(String.t(), map()) :: {:ok, term()} | {:error, term()}
   def patch(path, body), do: write(:patch, path, json: body)
 
+  @doc "Comme `post/2`."
   @spec put(String.t(), map()) :: {:ok, term()} | {:error, term()}
   def put(path, body), do: write(:put, path, json: body)
 
+  @doc "Comme `post/2`, sans corps."
   @spec delete(String.t()) :: {:ok, term()} | {:error, term()}
   def delete(path), do: write(:delete, path, [])
 
@@ -149,7 +157,48 @@ defmodule Sfumato.GitHub.Client do
     end
   end
 
-  # -- internes ---------------------------------------------------------
+  @doc "Message lisible pour une erreur du client."
+  @spec describe_error(term()) :: String.t()
+  def describe_error({:rate_limited, %DateTime{} = reset}),
+    do: "limite de l'API GitHub atteinte, réessaie après #{local_time(reset)}"
+
+  def describe_error(:not_found), do: "introuvable"
+  def describe_error({:http, status}), do: "erreur HTTP #{status}"
+  def describe_error({:http, status, ""}), do: "erreur HTTP #{status}"
+  def describe_error({:http, status, message}), do: "erreur HTTP #{status} (#{message})"
+  def describe_error(reason) when is_binary(reason), do: reason
+  def describe_error(reason), do: inspect(reason)
+
+  @doc """
+  Analyse une réponse 403/429 de GitHub : `{:wait, ms, reset}` si c'est une
+  limite de débit (`reset` : `DateTime` UTC de la remise à zéro), sinon
+  `:not_rate_limited` (vrai refus d'accès).
+
+    * `retry-after` : limite secondaire, délai donné en secondes ;
+    * `x-ratelimit-remaining: 0` + `x-ratelimit-reset` : limite principale ;
+    * message « rate limit » sans en-tête : GitHub conseille d'attendre 1 min.
+  """
+  @spec rate_limit_wait(map(), term(), integer()) ::
+          {:wait, non_neg_integer(), DateTime.t()} | :not_rate_limited
+  def rate_limit_wait(headers, body, now) do
+    header = fn name -> headers |> Map.get(name, []) |> List.first() |> parse_int() end
+
+    cond do
+      seconds = header.("retry-after") ->
+        wait(seconds, now)
+
+      header.("x-ratelimit-remaining") == 0 and header.("x-ratelimit-reset") ->
+        wait(max(header.("x-ratelimit-reset") - now, 0), now)
+
+      is_map(body) and body["message"] |> to_string() |> String.contains?("rate limit") ->
+        wait(60, now)
+
+      true ->
+        :not_rate_limited
+    end
+  end
+
+  # -- internes ---------------------------------------------------------------
 
   defp collect(_url, _params, _key, 0, acc), do: {:ok, acc, false}
 
@@ -259,8 +308,7 @@ defmodule Sfumato.GitHub.Client do
     end
   end
 
-  @doc false
-  def api_message(%{"message" => message} = body) do
+  defp api_message(%{"message" => message} = body) do
     details =
       body
       |> Map.get("errors", [])
@@ -274,37 +322,8 @@ defmodule Sfumato.GitHub.Client do
     Enum.join([message | details], " : ")
   end
 
-  def api_message(body) when is_binary(body) and body != "", do: String.slice(body, 0, 200)
-  def api_message(_), do: ""
-
-  @doc """
-  Analyse une réponse 403/429 de GitHub : `{:wait, ms, reset}` si c'est une
-  limite de débit (`reset` : `DateTime` UTC de la remise à zéro), sinon
-  `:not_rate_limited` (vrai refus d'accès).
-
-    * `retry-after` : limite secondaire, délai donné en secondes ;
-    * `x-ratelimit-remaining: 0` + `x-ratelimit-reset` : limite principale ;
-    * message « rate limit » sans en-tête : GitHub conseille d'attendre 1 min.
-  """
-  @spec rate_limit_wait(map(), term(), integer()) ::
-          {:wait, non_neg_integer(), DateTime.t()} | :not_rate_limited
-  def rate_limit_wait(headers, body, now) do
-    header = fn name -> headers |> Map.get(name, []) |> List.first() |> parse_int() end
-
-    cond do
-      seconds = header.("retry-after") ->
-        wait(seconds, now)
-
-      header.("x-ratelimit-remaining") == 0 and header.("x-ratelimit-reset") ->
-        wait(max(header.("x-ratelimit-reset") - now, 0), now)
-
-      is_map(body) and body["message"] |> to_string() |> String.contains?("rate limit") ->
-        wait(60, now)
-
-      true ->
-        :not_rate_limited
-    end
-  end
+  defp api_message(body) when is_binary(body) and body != "", do: String.slice(body, 0, 200)
+  defp api_message(_), do: ""
 
   # Une seconde de marge : l'horloge de GitHub et la nôtre diffèrent un peu.
   defp wait(seconds, now),
@@ -318,18 +337,6 @@ defmodule Sfumato.GitHub.Client do
       :error -> nil
     end
   end
-
-  @doc "Message lisible pour une erreur du client."
-  @spec describe_error(term()) :: String.t()
-  def describe_error({:rate_limited, %DateTime{} = reset}),
-    do: "limite de l'API GitHub atteinte, réessaie après #{local_time(reset)}"
-
-  def describe_error(:not_found), do: "introuvable"
-  def describe_error({:http, status}), do: "erreur HTTP #{status}"
-  def describe_error({:http, status, ""}), do: "erreur HTTP #{status}"
-  def describe_error({:http, status, message}), do: "erreur HTTP #{status} (#{message})"
-  def describe_error(reason) when is_binary(reason), do: reason
-  def describe_error(reason), do: inspect(reason)
 
   defp local_time(utc) do
     {_date, {h, m, _s}} =

@@ -12,6 +12,12 @@ defmodule Sfumato.Check do
 
   @type coverage :: %{notes: [String.t()], problems: [String.t()]}
 
+  @doc "Identifiant du check, repris dans `Finding.check`."
   @callback name() :: atom()
+
+  @doc """
+  Vérifie le compte `user`. `{:error, raison}` si le check n'a rien pu
+  vérifier ; un échec partiel va dans `problems`.
+  """
   @callback run(user :: String.t()) :: {:ok, [Finding.t()], coverage()} | {:error, term()}
 end

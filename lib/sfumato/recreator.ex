@@ -63,8 +63,16 @@ defmodule Sfumato.Recreator do
         }
 
   @doc "Suffixe du nom donné à l'ancien dépôt pendant la recréation."
+  @spec suffix() :: String.t()
   def suffix, do: @suffix
 
+  @doc """
+  Recrée `repo` en remplaçant `emails` par `noreply` (étapes et options :
+  voir le moduledoc). `{:ok, rapport}` dès que le nouveau dépôt existe, même
+  si l'ancien a été conservé (`deleted: false`) ; `{:error, étape, message}`
+  si elle échoue avant la migration (le message dit si la remise en état a
+  réussi).
+  """
   @spec run(String.t(), [String.t()], String.t(), keyword()) ::
           {:ok, report()} | {:error, step(), String.t()}
   def run(repo, emails, noreply, opts) do
@@ -120,7 +128,7 @@ defmodule Sfumato.Recreator do
 
   defp with_wiki(_info, _emails, _noreply, _opts, fun), do: fun.(nil)
 
-  # -- 1. vérifications -----------------------------------------------------
+  # -- 1. vérifications -------------------------------------------------------
 
   defp inspect_repo(ctx, repo) do
     with {:ok, info} <- fetch(ctx, "/repos/#{repo}", :inspect),
@@ -177,7 +185,7 @@ defmodule Sfumato.Recreator do
 
   defp old_repo(info), do: "#{info["owner"]["login"]}/#{info["name"]}#{@suffix}"
 
-  # -- 3 à 5. renommage, création, push -----------------------------------
+  # -- 3 à 5. renommage, création, push ---------------------------------------
 
   defp recreate(ctx, info, work, wiki) do
     repo = info["full_name"]
@@ -268,7 +276,7 @@ defmodule Sfumato.Recreator do
     end
   end
 
-  # -- 6 à 8. migration, suppression, vérification -------------------------
+  # -- 6 à 8. migration, suppression, vérification ----------------------------
 
   defp finish(ctx, info, old, new, wiki) do
     repo = info["full_name"]
@@ -763,7 +771,7 @@ defmodule Sfumato.Recreator do
     end)
   end
 
-  # -- rapport ---------------------------------------------------------------
+  # -- rapport ----------------------------------------------------------------
 
   defp write_report(ctx, repo, report) do
     path =
@@ -807,7 +815,7 @@ defmodule Sfumato.Recreator do
   defp section(_title, []), do: []
   defp section(title, items), do: ["", "## #{title}", "" | Enum.map(items, &"- #{&1}")]
 
-  # -- utilitaires -------------------------------------------------------------
+  # -- utilitaires ------------------------------------------------------------
 
   defp fetch(ctx, path, step) do
     case ctx.api.get(path) do

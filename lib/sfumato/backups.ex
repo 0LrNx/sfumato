@@ -115,10 +115,11 @@ defmodule Sfumato.Backups do
 
   defp same?(a, b), do: String.downcase(a) == String.downcase(b)
 
-  @doc "Dossier de sauvegarde d'un dépôt : `owner/nom` -> `owner__nom.git`."
+  @doc "Chemin de la sauvegarde de `repo` dans `backup_dir`."
   @spec repo_dir(String.t(), String.t()) :: String.t()
   def repo_dir(backup_dir, repo), do: Path.join(backup_dir, backup_name(repo))
 
-  @doc false
+  @doc "Nom de dossier d'un dépôt dans une sauvegarde : `owner/nom` -> `owner__nom.git`."
+  @spec backup_name(String.t()) :: String.t()
   def backup_name(repo), do: String.replace(repo, ["/", ":"], "__") <> ".git"
 end

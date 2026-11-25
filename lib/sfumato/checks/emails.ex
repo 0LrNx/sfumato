@@ -67,7 +67,7 @@ defmodule Sfumato.Checks.Emails do
     end
   end
 
-  # -- extraction (pure, testée) -----------------------------------------
+  # -- extraction (pure, testée) ----------------------------------------------
 
   @doc """
   Transforme des commits normalisés (`from_api/2`, `from_git/2`) en couples
@@ -159,12 +159,16 @@ defmodule Sfumato.Checks.Emails do
   def from_git(commit, repo),
     do: Map.merge(commit, %{repo: repo, url: Repo.commit_url(repo, commit.sha)})
 
-  # `noreply@github.com` : committer des commits faits via l'interface web.
-  @doc false
+  @doc """
+  Vrai pour une adresse noreply de GitHub (`…@users.noreply.github.com`, ou
+  `noreply@github.com`, committer des commits faits via l'interface web).
+  Ces adresses ne sont jamais des fuites.
+  """
+  @spec noreply?(String.t()) :: boolean()
   def noreply?(email),
     do: email == "noreply@github.com" or String.ends_with?(email, "noreply.github.com")
 
-  # -- sources API -------------------------------------------------------
+  # -- sources API ------------------------------------------------------------
 
   defp api_sources(login, cov) do
     {author, cov} = search(cov, "author:#{login}", 10)
@@ -256,7 +260,7 @@ defmodule Sfumato.Checks.Emails do
     end
   end
 
-  # -- source git ----------------------------------------------------------
+  # -- source git -------------------------------------------------------------
 
   defp git_sources(login, cov) do
     me? = same?(Client.authenticated_login(), login)
@@ -358,7 +362,7 @@ defmodule Sfumato.Checks.Emails do
     end
   end
 
-  # -- finding ---------------------------------------------------------------
+  # -- finding ----------------------------------------------------------------
 
   defp to_finding({email, occurrences}, login) do
     # Plus récents d'abord (dates ISO 8601 : l'ordre lexical suffit).
@@ -419,7 +423,7 @@ defmodule Sfumato.Checks.Emails do
     }
   end
 
-  # -- utilitaires -------------------------------------------------------------
+  # -- utilitaires ------------------------------------------------------------
 
   defp occurrence(r, roles) do
     %{

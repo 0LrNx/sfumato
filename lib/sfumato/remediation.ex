@@ -1,10 +1,15 @@
 defmodule Sfumato.Remediation do
   @moduledoc """
-  Aide à corriger les emails exposés : mailmap pour `git filter-repo` et
-  commandes de réécriture par dépôt.
+  Décide quoi corriger à partir des findings, sans rien exécuter :
 
-  Rien ici n'exécute de commande git : un push forcé est irréversible, on se
-  contente de préparer ce que l'utilisateur lancera lui-même.
+    * `fix_plan/2` et `recreate_plan/2` : emails et dépôts à traiter par
+      `Sfumato.Rewriter` et `Sfumato.Recreator` ;
+    * `mailmap/2` et `repo_commands/2` : correction manuelle avec
+      `git filter-repo`.
+
+  Seuls les emails vus au moins une fois comme auteur sont remplacés
+  d'office : un email vu seulement comme committer peut être celui d'un
+  mainteneur ou d'une CI.
   """
 
   alias Sfumato.Finding
@@ -93,11 +98,15 @@ defmodule Sfumato.Remediation do
   end
 
   @doc """
-  Ce que la recréation va traiter : les dépôts (à `login` ou à une
-  organisation : les droits d'administration sont vérifiés via l'API par le TUI)
-  où un email exposé apparaît encore, sous quelque forme que ce soit (historique, PR,
-  anciens commits, wiki : le wiki est recréé avec son dépôt), les emails à
-  remplacer et, par dépôt, les SHA à vérifier introuvables après coup.
+  Ce que la recréation va traiter :
+
+    * `repos` : dépôts où un email exposé apparaît encore, sous toute forme
+      (historique, PR, anciens commits, wiki, recréé avec son dépôt). Les
+      droits d'administration sont vérifiés ensuite par le TUI ;
+    * `emails` : emails à remplacer ;
+    * `old_shas` : par dépôt, SHA qui doivent être introuvables après coup ;
+    * `counts` : par dépôt, nombre de commits exposés (wiki compris).
+
   Les gists ne sont pas concernés.
   """
   @spec recreate_plan([Finding.t()], String.t()) :: %{
@@ -126,7 +135,6 @@ defmodule Sfumato.Remediation do
       emails: (mine ++ stale) |> Enum.map(& &1.subject) |> Enum.uniq(),
       repos: occurrences |> Enum.map(&elem(&1, 0)) |> Enum.uniq() |> Enum.sort(),
       old_shas: old_shas,
-      # Commits exposés par dépôt, wiki compris.
       counts:
         occurrences
         |> Enum.uniq_by(fn {repo, occ} -> {repo, occ.repo, occ.sha} end)

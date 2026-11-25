@@ -2,10 +2,17 @@ defmodule Sfumato.TUI.App do
   @moduledoc """
   TUI principal (runtime callback d'ExRatatui).
 
-  Écrans : `:home` (saisie du pseudo) -> `:scanning` -> `:results`
-  (fuites) -> `:repos` (dépôts de la fuite) -> `:commits` (commits du dépôt).
-  Entrée descend d'un niveau, Esc remonte.
-  Le scan tourne dans une Task ; le résultat revient par `handle_info/2`.
+  Écrans (`state.screen`) :
+
+    * `:home` (saisie du pseudo), `:login` (connexion via `gh`) ;
+    * `:scanning`, puis la navigation `:results` (fuites) -> `:repos`
+      (dépôts de la fuite) -> `:commits` (commits du dépôt), et `:coverage` ;
+    * correction (`c`) ou recréation (`r`) : `:fix_select` (choix des
+      dépôts) -> `:fix_confirm` (saisie du login) -> `:fixing`.
+
+  Entrée descend d'un niveau, Esc remonte. Tout ce qui est lent (scan, appels
+  API, correction, `gh`) tourne hors du processus TUI et renvoie son
+  résultat par message (`handle_info/2`).
   """
 
   use ExRatatui.App
@@ -23,7 +30,7 @@ defmodule Sfumato.TUI.App do
   @dim %Style{fg: :dark_gray}
   @nav_screens [:results, :repos, :commits]
 
-  # -- cycle de vie -------------------------------------------------------
+  # -- cycle de vie -----------------------------------------------------------
 
   @impl true
   def mount(_opts) do
@@ -76,7 +83,7 @@ defmodule Sfumato.TUI.App do
     ]
   end
 
-  # -- événements clavier -------------------------------------------------
+  # -- événements clavier -----------------------------------------------------
 
   @impl true
   def handle_event(%Event.Key{kind: "press"} = key, state) do
@@ -114,7 +121,7 @@ defmodule Sfumato.TUI.App do
     state
   end
 
-  # -- connexion GitHub (gh) ----------------------------------------------
+  # -- connexion GitHub (gh) --------------------------------------------------
 
   # `mode` : :login (connexion) ou :delete_repo (ajout du droit de
   # suppression). `return` : écran où revenir ensuite.
@@ -174,9 +181,10 @@ defmodule Sfumato.TUI.App do
   defp scope_status({:ok, :unknown}), do: :unknown
   defp scope_status({:error, reason}), do: {:error, Client.describe_error(reason)}
 
-  # Accueil
-  # Tab : touche que VS Code et les terminaux laissent passer (contrairement
-  # à Ctrl+G, intercepté par VS Code), et inutile dans la saisie du pseudo.
+  # -- touches par écran ------------------------------------------------------
+
+  # Accueil. Tab : laissée passer par VS Code (contrairement à Ctrl+G) et
+  # inutile dans la saisie du pseudo.
   defp on_key(:home, %Event.Key{code: "tab"}, state), do: {:noreply, start_login(state)}
 
   defp on_key(:home, %Event.Key{code: "esc"}, state), do: {:stop, state}
@@ -194,7 +202,7 @@ defmodule Sfumato.TUI.App do
 
   defp on_key(:login, _key, state), do: {:noreply, state}
 
-  # Scan en cours : Esc annule (le résultat tardif sera ignoré)
+  # Scan en cours : Esc annule (le résultat tardif sera ignoré).
   defp on_key(:scanning, %Event.Key{code: "esc"}, state),
     do: {:noreply, %{state | screen: :home, user: nil}}
 
@@ -262,11 +270,11 @@ defmodule Sfumato.TUI.App do
 
   defp on_key(:fixing, _key, %{fix: %{running: true}} = state), do: {:noreply, state}
 
-  # Correction terminée
+  # Correction terminée.
   defp on_key(:fixing, %Event.Key{code: "esc"}, state),
     do: {:noreply, %{state | screen: :results}}
 
-  # Navigation (résultats, dépôts, commits) : touches communes
+  # Touches communes aux écrans de navigation (q vaut partout ailleurs).
   defp on_key(_screen, %Event.Key{code: "q"}, state), do: {:stop, state}
 
   defp on_key(screen, %Event.Key{code: code}, state)
@@ -294,10 +302,9 @@ defmodule Sfumato.TUI.App do
        when screen in @nav_screens and is_binary(user),
        do: launch_scan(state, user)
 
-  # Résultats -> dépôts de la fuite sélectionnée
+  # Résultats. v : couverture du scan ; Entrée : dépôts de la fuite.
   defp on_key(:results, %Event.Key{code: "esc"}, state), do: {:noreply, %{state | screen: :home}}
 
-  # Couverture du scan
   defp on_key(:results, %Event.Key{code: "v"}, state),
     do: {:noreply, %{state | screen: :coverage}}
 
@@ -311,13 +318,13 @@ defmodule Sfumato.TUI.App do
     end
   end
 
-  # Dépôts -> commits du dépôt sélectionné
+  # Dépôts. Entrée : commits du dépôt.
   defp on_key(:repos, %Event.Key{code: "esc"}, state), do: {:noreply, %{state | screen: :results}}
 
   defp on_key(:repos, %Event.Key{code: "enter"}, state),
     do: {:noreply, %{state | screen: :commits, commit_selected: 0}}
 
-  # Commits
+  # Commits. o : ouvre le commit dans le navigateur.
   defp on_key(:commits, %Event.Key{code: "esc"}, state), do: {:noreply, %{state | screen: :repos}}
 
   defp on_key(:commits, %Event.Key{code: "o"}, state) do
@@ -340,7 +347,7 @@ defmodule Sfumato.TUI.App do
     Map.put(state, field, value)
   end
 
-  # -- sélection courante -------------------------------------------------
+  # -- sélection courante -----------------------------------------------------
 
   defp current_finding(state), do: Enum.at(state.findings, state.selected)
 
@@ -370,7 +377,7 @@ defmodule Sfumato.TUI.App do
 
   defp current_commit(state), do: Enum.at(current_commits(state), state.commit_selected)
 
-  # -- remédiation --------------------------------------------------------
+  # -- remédiation ------------------------------------------------------------
 
   defp mailmap_path(%{profile: %{"login" => login}}), do: Path.expand("mailmap-#{login}.txt")
   defp mailmap_path(state), do: Path.expand("mailmap-#{state.user}.txt")
@@ -570,10 +577,9 @@ defmodule Sfumato.TUI.App do
       fix.mode == :recreate and fix.scope == :checking ->
         %{state | notice: {:error, "Vérification du droit delete_repo en cours, réessaie."}}
 
-      # Sans ce droit, chaque ancien dépôt resterait en privé à supprimer
-      # à la main : autant l'ajouter d'abord.
-      # Relit les droits à chaque essai : le droit a pu être ajouté dans un
-      # autre terminal entre-temps.
+      # Sans ce droit, chaque ancien dépôt resterait à supprimer à la main.
+      # Les droits sont relus à chaque essai : ils ont pu être ajoutés dans
+      # un autre terminal.
       fix.mode == :recreate and fix.scope == :missing ->
         Client.reset()
 
@@ -699,7 +705,7 @@ defmodule Sfumato.TUI.App do
     Task.start(fn -> System.cmd(cmd, args, stderr_to_stdout: true) end)
   end
 
-  # -- messages asynchrones ----------------------------------------------
+  # -- messages asynchrones ---------------------------------------------------
 
   @impl true
   def handle_info(:fix_console, state) do
@@ -852,6 +858,8 @@ defmodule Sfumato.TUI.App do
   # Messages périmés (scan annulé) ou inconnus
   def handle_info(_msg, state), do: {:noreply, state}
 
+  # -- scan -------------------------------------------------------------------
+
   defp start_scan(state) do
     user =
       state.input
@@ -894,7 +902,7 @@ defmodule Sfumato.TUI.App do
 
   defp format_error(other), do: "Erreur : #{Client.describe_error(other)}"
 
-  # -- vues ---------------------------------------------------------------
+  # -- vues -------------------------------------------------------------------
 
   defp body_widgets(%{screen: :home} = state, body) do
     [input_rect, auth_rect, status_rect] =

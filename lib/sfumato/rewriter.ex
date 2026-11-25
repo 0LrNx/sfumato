@@ -147,26 +147,6 @@ defmodule Sfumato.Rewriter do
     end
   end
 
-  # -- internes ---------------------------------------------------------
-
-  # fast-export -> réécriture -> fast-import, dans la copie de travail.
-  # (filter-branch lance plusieurs processus par commit : sous Windows, il
-  # faut plus de 10 min pour quelques centaines de commits.)
-  defp rewrite(work, emails, noreply) do
-    export =
-      ~w(fast-export --no-data --use-done-feature --signed-tags=strip --signed-commits=strip) ++
-        ~w(--tag-of-filtered-object=rewrite --branches --tags)
-
-    with {:ok, stream} <- git(export, work, [], stderr_to_stdout: false),
-         {new, changed} when changed > 0 <- rewrite_stream(stream, emails, noreply),
-         {:ok, _} <- git(~w(fast-import --force --quiet), work, [], input: new) do
-      {:ok, true}
-    else
-      {_stream, 0} -> {:ok, false}
-      {:error, out} -> {:error, :rewrite, out}
-    end
-  end
-
   @doc """
   Push forcé des branches puis des tags de `work` vers `url`. Si le jeton
   est refusé (ex. : fine-grained en lecture seule), retente avec le
@@ -180,6 +160,26 @@ defmodule Sfumato.Rewriter do
 
       result ->
         result
+    end
+  end
+
+  # -- internes ---------------------------------------------------------------
+
+  # fast-export -> réécriture -> fast-import, dans la copie de travail.
+  # Pas filter-branch : un processus par commit, plus de 10 min sous
+  # Windows pour quelques centaines de commits.
+  defp rewrite(work, emails, noreply) do
+    export =
+      ~w(fast-export --no-data --use-done-feature --signed-tags=strip --signed-commits=strip) ++
+        ~w(--tag-of-filtered-object=rewrite --branches --tags)
+
+    with {:ok, stream} <- git(export, work, [], stderr_to_stdout: false),
+         {new, changed} when changed > 0 <- rewrite_stream(stream, emails, noreply),
+         {:ok, _} <- git(~w(fast-import --force --quiet), work, [], input: new) do
+      {:ok, true}
+    else
+      {_stream, 0} -> {:ok, false}
+      {:error, out} -> {:error, :rewrite, out}
     end
   end
 
