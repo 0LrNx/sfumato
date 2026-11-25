@@ -175,7 +175,8 @@ defmodule Sfumato.RecreatorTest do
 
     assert archived.title == "[PR #2] Ajoute X"
     assert archived.body =~ "Description de la PR"
-    assert archived.body =~ "**@moi** (2025-01-02) :\n\nMerci !"
+    # Mention neutralisée : personne n'est notifié de nouveau.
+    assert archived.body =~ "**@​moi** (2025-01-02) :\n\nMerci !"
 
     assert {:patch, "/repos/moi/projet/issues/3", %{state: "closed", state_reason: "completed"}} in calls
 
@@ -184,6 +185,17 @@ defmodule Sfumato.RecreatorTest do
 
     assert index.(&match?({:delete, "/repos/" <> @old, _}, &1)) >
              index.(&match?({:graphql, _, _}, &1))
+  end
+
+  test "neutralise les mentions sans toucher aux emails ni au code" do
+    text = "@alice et @orga/equipe, voir moi@example.com et `@code`.\n@bob"
+    z = "​"
+
+    assert Recreator.silence_mentions(text) ==
+             "@#{z}alice et @#{z}orga/equipe, voir moi@example.com et `@code`.
+@#{z}bob"
+
+    assert Recreator.silence_mentions(nil) == nil
   end
 
   test "refuse un dépôt public avec des forks, sans rien modifier", ctx do

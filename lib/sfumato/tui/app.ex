@@ -239,6 +239,13 @@ defmodule Sfumato.TUI.App do
 
   defp on_key(:fix_confirm, %Event.Key{code: "enter"}, state), do: {:noreply, confirm_fix(state)}
 
+  # Texte long (avertissements) sur un petit terminal : ↑/↓ le font défiler.
+  defp on_key(:fix_confirm, %Event.Key{code: code}, %{fix: fix} = state)
+       when code in ["up", "down", "page_up", "page_down"] do
+    delta = %{"up" => -1, "down" => 1, "page_up" => -10, "page_down" => 10}[code]
+    {:noreply, %{state | fix: %{fix | scroll: max(fix.scroll + delta, 0)}}}
+  end
+
   defp on_key(:fix_confirm, %Event.Key{code: "tab"}, %{fix: %{mode: :recreate}} = state),
     do: {:noreply, start_login(state, :delete_repo, :fix_confirm)}
 
@@ -471,6 +478,11 @@ defmodule Sfumato.TUI.App do
       visibility: nil,
       # Recréation : dépôts concernés mais non proposés, [{dépôt, raison}].
       skipped: [],
+      # Personnes qui recevront des notifications : :checking ou
+      # %{dépôt => %{collaborators, watchers, open}}.
+      audience: nil,
+      # Défilement du texte de confirmation.
+      scroll: 0,
       # Recréation : dépôts privés parmi ceux proposés.
       private: MapSet.new(),
       backup_root: nil,
@@ -508,8 +520,44 @@ defmodule Sfumato.TUI.App do
             status: Map.new(repos, &{&1, :pending})
         }
 
-        %{state | screen: :fix_confirm, fix: fix}
+        check_audience(repos)
+        %{state | screen: :fix_confirm, fix: %{fix | audience: :checking}}
     end
+  end
+
+  # Qui sera notifié (souvent par email) par la réécriture ou la recréation.
+  defp check_audience(repos) do
+    parent = self()
+
+    Task.start(fn ->
+      audience =
+        Map.new(repos, fn repo ->
+          info =
+            case Client.get("/repos/#{repo}") do
+              {:ok, info} -> info
+              _ -> %{}
+            end
+
+          owner = get_in(info, ["owner", "login"])
+
+          collaborators =
+            case Client.get_all("/repos/#{repo}/collaborators", [affiliation: "direct"],
+                   max_pages: 5
+                 ) do
+              {:ok, list, _} -> Enum.count(list, &(&1["login"] != owner))
+              _ -> nil
+            end
+
+          {repo,
+           %{
+             collaborators: collaborators,
+             watchers: info["subscribers_count"],
+             open: info["open_issues_count"]
+           }}
+        end)
+
+      send(parent, {:audience, audience})
+    end)
   end
 
   defp confirm_fix(%{fix: fix} = state) do
@@ -798,6 +846,9 @@ defmodule Sfumato.TUI.App do
     {:noreply, %{state | fix: %{fix | now: System.monotonic_time(:millisecond)}}}
   end
 
+  def handle_info({:audience, audience}, %{fix: %{audience: :checking} = fix} = state),
+    do: {:noreply, %{state | fix: %{fix | audience: audience}}}
+
   # Messages périmés (scan annulé) ou inconnus
   def handle_info(_msg, state), do: {:noreply, state}
 
@@ -1056,7 +1107,8 @@ defmodule Sfumato.TUI.App do
         else: {rewrite_text(fix, repos, emails), " Correction automatique "}
 
     [
-      {%Paragraph{text: text, wrap: true, block: block(title, :red)}, text_rect},
+      {%Paragraph{text: text, wrap: true, scroll: {fix.scroll, 0}, block: block(title, :red)},
+       text_rect},
       {%TextInput{
          state: fix.confirm,
          placeholder: "Tape « #{fix.login} » pour confirmer…",
@@ -1149,8 +1201,58 @@ defmodule Sfumato.TUI.App do
       branches, Pages (liste dans le rapport). Un dépôt public avec des forks
       est refusé : les forks garderaient les anciens commits.
 
-    #{org_warning(fix)}  Droit delete_repo : #{scope_label(fix.scope)}
+    #{notify_warning(fix)}#{org_warning(fix)}  Droit delete_repo : #{scope_label(fix.scope)}
     """
+  end
+
+  # Ce qui enverra des notifications (souvent des emails) à d'autres
+  # personnes, avec les chiffres de chaque dépôt.
+  defp notify_warning(%{audience: :checking}),
+    do: "  Notifications : vérification des collaborateurs et watchers…\n\n"
+
+  defp notify_warning(%{audience: audience} = fix) when is_map(audience) do
+    lines =
+      for repo <- fix.plan.repos,
+          a = Map.get(audience, repo, %{}),
+          parts = audience_parts(a, fix.mode),
+          parts != [] do
+        "    #{repo} : #{Enum.join(parts, ", ")}"
+      end
+
+    case lines do
+      [] ->
+        "  Notifications : personne d'autre que toi n'est abonné à ces dépôts.\n\n"
+
+      lines ->
+        "  ATTENTION, d'autres personnes vont recevoir des notifications (souvent\n" <>
+          "  par email) :\n" <>
+          Enum.join(lines, "\n") <>
+          "\n" <> notify_details(fix.mode) <> "  Préviens-les avant de confirmer.\n\n"
+    end
+  end
+
+  defp notify_warning(_fix), do: ""
+
+  defp audience_parts(a, mode) do
+    [
+      mode == :recreate && a[:collaborators] && a.collaborators > 0 &&
+        "#{a.collaborators} collaborateur(s) réinvité(s)",
+      a[:watchers] && a.watchers > 1 && "#{a.watchers - 1} watcher(s)",
+      a[:open] && a.open > 0 && "#{a.open} issue(s)/PR ouverte(s)"
+    ]
+    |> Enum.filter(&is_binary/1)
+  end
+
+  defp notify_details(:recreate) do
+    "  Les collaborateurs reçoivent une invitation à accepter de nouveau ; les\n" <>
+      "  personnes abonnées aux issues transférées et aux PR recréées sont\n" <>
+      "  notifiées. Les @mentions des PR archivées et des releases sont\n" <>
+      "  neutralisées (personne n'est cité de nouveau).\n"
+  end
+
+  defp notify_details(_rewrite) do
+    "  Le push forcé apparaît dans les PR ouvertes (« force-pushed ») et notifie\n" <>
+      "  leurs participants ; les watchers le voient passer.\n"
   end
 
   # Dépôts d'organisation : d'autres personnes travaillent dessus.
@@ -1194,6 +1296,8 @@ defmodule Sfumato.TUI.App do
       signés perdent leur signature. Les PR et les anciens SHA gardent
       l'ancien email : la touche r (recréation) les efface pour de bon.
       Les dépôts au-delà de la limite du scan ne sont pas traités.
+
+    #{notify_warning(fix)}
     """
   end
 
@@ -1478,10 +1582,11 @@ defmodule Sfumato.TUI.App do
     do: "↑/↓ naviguer · Espace cocher · a tout (dé)cocher · Entrée continuer · Esc annuler"
 
   defp footer_text(%{screen: :fix_confirm, fix: %{mode: :recreate}}),
-    do: "Entrée confirmer · Tab ajouter le droit delete_repo · Esc retour au choix des dépôts"
+    do:
+      "↑/↓ défiler · Entrée confirmer · Tab ajouter le droit delete_repo · Esc retour au choix des dépôts"
 
   defp footer_text(%{screen: :fix_confirm}),
-    do: "Entrée confirmer · Esc retour au choix des dépôts"
+    do: "↑/↓ défiler · Entrée confirmer · Esc retour au choix des dépôts"
 
   defp footer_text(%{screen: :fixing, fix: %{running: true, stopping: true}}),
     do: "Arrêt après le dépôt en cours…"

@@ -538,12 +538,25 @@ defmodule Sfumato.Recreator do
       [header, pull["body"] || "_Pas de description._"] ++
         if(discussion == [], do: [], else: ["---\n### Discussion" | discussion])
 
-    body = Enum.join(body, "\n\n")
+    body = body |> Enum.join("\n\n") |> silence_mentions()
 
     if String.length(body) > @max_body,
       do: String.slice(body, 0, @max_body) <> "\n\n_(tronqué : voir la sauvegarde locale)_",
       else: body
   end
+
+  @doc """
+  Neutralise les mentions (`@pseudo`, `@orga/équipe`) : recopiées telles
+  quelles dans le nouveau dépôt, chacune enverrait une notification (souvent
+  un email) à la personne citée. Un espace sans chasse après `@` garde le
+  texte lisible sans créer de mention. Les adresses email ne sont pas
+  touchées.
+  """
+  @spec silence_mentions(String.t() | nil) :: String.t() | nil
+  def silence_mentions(nil), do: nil
+
+  def silence_mentions(text),
+    do: Regex.replace(~r/(^|[^\w`\/])@(?=[A-Za-z0-9])/u, text, "\\1@\u200B")
 
   defp releases(r, ctx, old, repo) do
     with_list(r, ctx, "/repos/#{old}/releases", [], "releases", true, fn r, list ->
@@ -555,7 +568,7 @@ defmodule Sfumato.Recreator do
           compact(%{
             tag_name: rel["tag_name"],
             name: rel["name"],
-            body: rel["body"],
+            body: silence_mentions(rel["body"]),
             draft: rel["draft"],
             prerelease: rel["prerelease"],
             # Un ancien SHA n'existe plus ; une branche, si.
