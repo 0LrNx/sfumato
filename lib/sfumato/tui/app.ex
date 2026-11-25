@@ -395,21 +395,23 @@ defmodule Sfumato.TUI.App do
 
   # Recréation : efface aussi les PR et anciens commits encore servis.
   defp open_recreate(%{profile: %{"id" => id, "login" => login}} = state) do
-    case Remediation.recreate_plan(state.findings, login) do
-      %{repos: []} ->
-        %{state | notice: {:error, "Aucun de tes dépôts n'est concerné : rien à recréer."}}
+    plan = Remediation.recreate_plan(state.findings, login)
+    skipped = Remediation.recreate_skipped(state.findings, login)
 
-      plan ->
-        # La liste reste vide le temps de vérifier quels dépôts sont publics.
-        fix = %{
-          new_fix(:recreate, plan, login, id, plan.counts)
-          | all_repos: [],
-            chosen: MapSet.new(),
-            visibility: :checking
-        }
+    if plan.repos == [] and skipped == [] do
+      %{state | notice: {:error, "Aucun de tes dépôts n'est concerné : rien à recréer."}}
+    else
+      # La liste reste vide le temps de vérifier quels dépôts sont publics.
+      fix = %{
+        new_fix(:recreate, plan, login, id, plan.counts)
+        | all_repos: [],
+          chosen: MapSet.new(),
+          visibility: :checking,
+          skipped: skipped
+      }
 
-        check_visibility(plan.repos)
-        check_scopes(%{state | screen: :fix_select, fix: fix})
+      check_visibility(plan.repos)
+      check_scopes(%{state | screen: :fix_select, fix: fix})
     end
   end
 
@@ -453,6 +455,8 @@ defmodule Sfumato.TUI.App do
       # Recréation : :checking, puis nombre de dépôts écartés (privés ou
       # introuvables).
       visibility: nil,
+      # Recréation : dépôts concernés mais non proposés, [{dépôt, raison}].
+      skipped: [],
       backup_root: nil,
       status: %{},
       running: false
@@ -707,29 +711,28 @@ defmodule Sfumato.TUI.App do
         {:visibility, visibility},
         %{screen: :fix_select, fix: %{mode: :recreate, visibility: :checking} = fix} = state
       ) do
-    case Remediation.exposed_repos(fix.plan.repos, visibility) do
-      [] ->
-        {:noreply,
-         %{
-           state
-           | screen: :results,
-             fix: nil,
-             notice: {:ok, "Aucun dépôt public exposé : les dépôts privés ne sont pas visibles."}
-         }}
+    repos = Remediation.exposed_repos(fix.plan.repos, visibility)
 
-      repos ->
-        hidden = length(fix.plan.repos) - length(repos)
+    # Les écartés restent affichés avec leur raison : un dépôt qui manque
+    # sans explication fait croire à un oubli.
+    hidden =
+      for repo <- fix.plan.repos, repo not in repos do
+        case Map.get(visibility, repo) do
+          :private -> {repo, "privé : ses commits ne sont pas visibles publiquement"}
+          _ -> {repo, "introuvable via l'API (supprimé, renommé ou accès refusé)"}
+        end
+      end
 
-        fix = %{
-          fix
-          | all_repos: repos,
-            chosen: MapSet.new(repos),
-            cursor: 0,
-            visibility: hidden
-        }
+    fix = %{
+      fix
+      | all_repos: repos,
+        chosen: MapSet.new(repos),
+        cursor: 0,
+        visibility: length(hidden),
+        skipped: Enum.sort(hidden ++ fix.skipped)
+    }
 
-        {:noreply, %{state | fix: fix}}
-    end
+    {:noreply, %{state | fix: fix}}
   end
 
   def handle_info(
@@ -980,10 +983,10 @@ defmodule Sfumato.TUI.App do
         "#{box} #{repo} (#{n} commit#{if n > 1, do: "s"})"
       end)
 
-    [
+    list =
       {%ListWidget{
-         items: items,
-         selected: fix.cursor,
+         items: if(items == [], do: ["(aucun dépôt public à recréer)"], else: items),
+         selected: if(items == [], do: nil, else: fix.cursor),
          highlight_style: %Style{modifiers: [:bold, :reversed]},
          scroll_padding: 2,
          block:
@@ -993,7 +996,26 @@ defmodule Sfumato.TUI.App do
              :red
            )
        }, body}
-    ]
+
+    case Map.get(fix, :skipped, []) do
+      [] ->
+        [list]
+
+      skipped ->
+        lines = Enum.map_join(skipped, "\n", fn {repo, why} -> "  #{repo} : #{why}" end)
+        height = min(length(skipped) + 2, div(body.height, 2))
+        [list_rect, skip_rect] = Layout.split(body, :vertical, [{:min, 3}, {:length, height}])
+
+        [
+          put_elem(list, 1, list_rect),
+          {%Paragraph{
+             text: lines,
+             wrap: true,
+             style: %Style{fg: :dark_gray},
+             block: block(" Non proposés (#{length(skipped)}) ", :dark_gray)
+           }, skip_rect}
+        ]
+    end
   end
 
   # Correction automatique : confirmation
@@ -1053,7 +1075,9 @@ defmodule Sfumato.TUI.App do
     split_view(
       body,
       list(
-        Enum.map(groups, fn {r, o} -> "#{ownership_tag(state, r)} #{r} (#{length(o)})" end),
+        Enum.map(groups, fn {r, o} ->
+          "#{ownership_tag(state, r)} #{r} (#{length(o)})#{private_tag(o)}"
+        end),
         state.repo_selected,
         " Dépôts (#{length(groups)}) · #{current_finding(state).subject || current_finding(state).title} "
       ),
@@ -1159,7 +1183,11 @@ defmodule Sfumato.TUI.App do
           ""
 
         groups ->
-          lines = Enum.map_join(groups, "\n", fn {repo, o} -> "    #{repo} (#{length(o)})" end)
+          lines =
+            Enum.map_join(groups, "\n", fn {repo, o} ->
+              "    #{repo} (#{length(o)})#{private_tag(o)}"
+            end)
+
           "\n\n  Dépôts concernés :\n#{lines}\n\n  Entrée : voir les dépôts et commits"
       end
 
@@ -1176,8 +1204,14 @@ defmodule Sfumato.TUI.App do
       Date    : #{c.date || "inconnue"}
       Rôle    : #{roles_label(c.roles)}
       Lien    : #{c.url || "—"}
+    #{if Map.get(c, :private), do: "\n  Dépôt privé : moins grave, visible seulement de tes collaborateurs.\n  À corriger avant de le rendre public.", else: ""}
     """
   end
+
+  defp private_tag([occ | _]),
+    do: if(Map.get(occ, :private), do: " · privé, moins grave", else: "")
+
+  defp private_tag(_), do: ""
 
   defp commit_line(c),
     do: "#{short_sha(c.sha)}  #{short_date(c.date)}  #{location_tag(c)}#{c.message}"

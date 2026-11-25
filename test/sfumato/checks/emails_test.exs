@@ -41,8 +41,19 @@ defmodule Sfumato.Checks.EmailsTest do
                date: "2025-03-01T10:00:00Z",
                message: "Corrige le parseur",
                roles: [:author],
-               location: :history
+               location: :history,
+               private: false
              }
+    end
+
+    test "garde la visibilité privée du dépôt" do
+      record =
+        api_commit("moi@example.com", "ci@example.org")
+        |> Emails.from_api("moi/secret")
+        |> Map.put(:private, true)
+
+      assert [{_, %{private: true}}] =
+               Emails.extract_occurrences([record], known(["moi@example.com"]))
     end
 
     test "ignore les emails qui ne sont pas rattachés au compte" do

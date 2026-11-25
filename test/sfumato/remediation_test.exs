@@ -101,6 +101,25 @@ defmodule Sfumato.RemediationTest do
            }
   end
 
+  test "les dépôts écartés de la recréation sont listés avec leur raison" do
+    occ = fn repo, roles ->
+      %{repo: repo, sha: "1", url: nil, date: nil, message: "", roles: roles}
+      |> Map.put(:location, :pull_request)
+    end
+
+    mine = %{
+      finding("moi@example.com", [:author])
+      | occurrences: [occ.("moi/a", [:author]), occ.("autre/pr", [:author])]
+    }
+
+    ci = %{finding("ci@example.org", [:committer]) | occurrences: [occ.("moi/z", [:committer])]}
+
+    assert [
+             {"autre/pr", "appartient à autre" <> _},
+             {"moi/z", "ci@example.org n'y est que committer" <> _}
+           ] = Remediation.recreate_skipped([mine, ci], "moi")
+  end
+
   test "seuls les dépôts publics sont proposés à la recréation" do
     visibility = %{"moi/a" => :public, "moi/b" => :private, "moi/c" => :unknown}
 

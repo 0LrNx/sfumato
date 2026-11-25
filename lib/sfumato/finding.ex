@@ -25,7 +25,9 @@ defmodule Sfumato.Finding do
           date: String.t() | nil,
           message: String.t(),
           roles: [role()],
-          location: location()
+          location: location(),
+          # Dépôt privé ou gist secret : exposition limitée aux collaborateurs.
+          private: boolean()
         }
 
   @type t :: %__MODULE__{

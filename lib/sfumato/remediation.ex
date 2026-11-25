@@ -135,6 +135,45 @@ defmodule Sfumato.Remediation do
   end
 
   @doc """
+  Dépôts où un email exposé apparaît mais que `recreate_plan/2` écarte, avec
+  la raison : dépôt d'une autre personne, ou email vu seulement comme
+  committer (peut-être pas le tien). Les gists ne sont pas listés.
+  """
+  @spec recreate_skipped([Finding.t()], String.t()) :: [{String.t(), String.t()}]
+  def recreate_skipped(findings, login) do
+    plan = recreate_plan(findings, login)
+    planned = MapSet.new(plan.repos, &String.downcase/1)
+    {_mine, unsure} = split_emails(findings)
+    unsure = MapSet.new(unsure, & &1.subject)
+
+    for f <- findings,
+        f.check in [:emails, :stale_commits],
+        occ <- f.occurrences,
+        Repo.kind(occ.repo) in [:repo, :wiki],
+        repo = String.replace_suffix(occ.repo, ".wiki", ""),
+        not MapSet.member?(planned, String.downcase(repo)),
+        reason = skip_reason(repo, f, unsure, login),
+        uniq: true do
+      {repo, reason}
+    end
+    |> Enum.uniq_by(fn {repo, _} -> String.downcase(repo) end)
+    |> Enum.sort()
+  end
+
+  defp skip_reason(repo, f, unsure, login) do
+    cond do
+      not owned?(repo, login) ->
+        "appartient à #{Repo.owner(repo)} : seul son propriétaire peut le recréer"
+
+      MapSet.member?(unsure, f.subject) ->
+        "#{f.subject} n'y est que committer (pas forcément ton email)"
+
+      true ->
+        "non traité"
+    end
+  end
+
+  @doc """
   Dépôts réellement exposés : publics. Un dépôt privé n'est visible que de
   ses collaborateurs, le recréer n'apporte rien. `visibility` associe
   chaque dépôt à `:public`, `:private` ou `:unknown` (introuvable, erreur) ;

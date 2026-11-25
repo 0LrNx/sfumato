@@ -274,6 +274,16 @@ defmodule Sfumato.Checks.Emails do
     {repos, cov} = list(cov, repos_path, repos_params, "liste des dépôts")
     {gists, cov} = list(cov, gists_path, [], "liste des gists")
 
+    # Dépôts privés (et leurs wikis) et gists secrets : visibles seulement
+    # du propriétaire et des collaborateurs.
+    private =
+      MapSet.new(
+        Enum.flat_map(repos, fn r ->
+          if r["private"], do: [r["full_name"], r["full_name"] <> ".wiki"], else: []
+        end) ++
+          for(g <- gists, g["public"] == false, do: "gist:#{login}/#{g["id"]}")
+      )
+
     targets =
       Enum.flat_map(repos, fn r ->
         wiki = if r["has_wiki"], do: [r["full_name"] <> ".wiki"], else: []
@@ -294,7 +304,7 @@ defmodule Sfumato.Checks.Emails do
     {records, cov, scanned, cloned} =
       Enum.reduce(results, {[], cov, %{repo: 0, wiki: 0, gist: 0}, MapSet.new()}, fn
         {{:ok, {:ok, commits}}, id}, {acc, cov, n, cloned} ->
-          {acc ++ Enum.map(commits, &from_git(&1, id)), cov,
+          {acc ++ Enum.map(commits, &Map.put(from_git(&1, id), :private, id in private)), cov,
            Map.update!(n, Repo.kind(id), &(&1 + 1)), MapSet.put(cloned, String.downcase(id))}
 
         {{:ok, {:error, out}}, id}, {acc, cov, n, cloned} ->
@@ -345,9 +355,30 @@ defmodule Sfumato.Checks.Emails do
       |> Enum.reject(&(elem(&1, 0) == 0))
       |> Enum.map_join("\n", fn {n, label} -> "  - #{n} #{label}" end)
 
+    private = Enum.count(occurrences, &Map.get(&1, :private, false))
+    all_private? = private == length(occurrences)
+
+    # Un dépôt privé n'est lisible que par ses collaborateurs : fuite moins
+    # grave, mais elle deviendrait publique si le dépôt l'était un jour.
+    breakdown =
+      cond do
+        private == 0 ->
+          breakdown
+
+        all_private? ->
+          breakdown <>
+            "\n  Tous dans des dépôts privés : moins grave, seuls tes collaborateurs " <>
+            "les voient (à corriger avant de rendre un dépôt public)."
+
+        true ->
+          breakdown <>
+            "\n  Dont #{private} dans des dépôts privés (moins grave : visibles " <>
+            "seulement de tes collaborateurs)."
+      end
+
     %Finding{
       check: :emails,
-      severity: :high,
+      severity: if(all_private?, do: :medium, else: :high),
       title: "Email exposé : #{email}",
       subject: email,
       detail:
@@ -371,7 +402,8 @@ defmodule Sfumato.Checks.Emails do
       date: r.date,
       message: first_line(r.message),
       roles: roles,
-      location: r.location
+      location: r.location,
+      private: Map.get(r, :private, false)
     }
   end
 
