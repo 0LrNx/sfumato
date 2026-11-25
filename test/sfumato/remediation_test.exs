@@ -121,12 +121,16 @@ defmodule Sfumato.RemediationTest do
            ] = Remediation.recreate_skipped([mine, ci], "moi")
   end
 
-  test "seuls les dépôts publics sont proposés à la recréation" do
-    visibility = %{"moi/a" => :public, "moi/b" => :private, "moi/c" => :unknown}
+  test "les dépôts publics et privés où l'on est admin sont proposés à la recréation" do
+    visibility = %{
+      "moi/a" => :public,
+      "moi/b" => :private,
+      "moi/c" => :unknown,
+      "orga/e" => {:not_admin, "orga"}
+    }
 
-    assert Remediation.exposed_repos(["moi/a", "moi/b", "moi/c", "moi/d"], visibility) == [
-             "moi/a"
-           ]
+    repos = ["moi/a", "moi/b", "moi/c", "moi/d", "orga/e"]
+    assert Remediation.exposed_repos(repos, visibility) == ["moi/a", "moi/b"]
   end
 
   test "les commandes poussent branches et tags sans --mirror" do

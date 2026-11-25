@@ -42,7 +42,8 @@ defmodule Sfumato.Checks.EmailsTest do
                message: "Corrige le parseur",
                roles: [:author],
                location: :history,
-               private: false
+               private: false,
+               managed: false
              }
     end
 

@@ -27,7 +27,9 @@ defmodule Sfumato.Finding do
           roles: [role()],
           location: location(),
           # Dépôt privé ou gist secret : exposition limitée aux collaborateurs.
-          private: boolean()
+          private: boolean(),
+          # Dépôt cloné par le scan : à l'utilisateur ou à une orga où il est admin.
+          managed: boolean()
         }
 
   @type t :: %__MODULE__{

@@ -263,7 +263,7 @@ defmodule Sfumato.Checks.Emails do
 
     {repos_path, repos_params, gists_path} =
       if me?,
-        do: {"/user/repos", [affiliation: "owner"], "/gists"},
+        do: {"/user/repos", [affiliation: "owner,organization_member"], "/gists"},
         else: {"/users/#{login}/repos", [type: "owner"], "/users/#{login}/gists"}
 
     cov =
@@ -272,6 +272,24 @@ defmodule Sfumato.Checks.Emails do
         else: note(cov, "Dépôts publics seulement (pas de jeton pour ce compte)")
 
     {repos, cov} = list(cov, repos_path, repos_params, "liste des dépôts")
+
+    # Dépôts d'organisation : seulement ceux où l'utilisateur est admin, donc
+    # qu'il peut corriger ou recréer (cloner toute une orga serait long).
+    {own, org} = Enum.split_with(repos, &same?(get_in(&1, ["owner", "login"]), login))
+    org = Enum.filter(org, &get_in(&1, ["permissions", "admin"]))
+    repos = own ++ org
+    managed = MapSet.new(org, &String.downcase(&1["owner"]["login"]))
+
+    cov =
+      if org == [],
+        do: cov,
+        else:
+          note(
+            cov,
+            "#{length(org)} dépôt(s) d'organisation où tu es admin inclus " <>
+              "(#{managed |> Enum.sort() |> Enum.join(", ")})"
+          )
+
     {gists, cov} = list(cov, gists_path, [], "liste des gists")
 
     # Dépôts privés (et leurs wikis) et gists secrets : visibles seulement
@@ -304,8 +322,12 @@ defmodule Sfumato.Checks.Emails do
     {records, cov, scanned, cloned} =
       Enum.reduce(results, {[], cov, %{repo: 0, wiki: 0, gist: 0}, MapSet.new()}, fn
         {{:ok, {:ok, commits}}, id}, {acc, cov, n, cloned} ->
-          {acc ++ Enum.map(commits, &Map.put(from_git(&1, id), :private, id in private)), cov,
-           Map.update!(n, Repo.kind(id), &(&1 + 1)), MapSet.put(cloned, String.downcase(id))}
+          {acc ++
+             Enum.map(
+               commits,
+               &(from_git(&1, id) |> Map.put(:private, id in private) |> Map.put(:managed, true))
+             ), cov, Map.update!(n, Repo.kind(id), &(&1 + 1)),
+           MapSet.put(cloned, String.downcase(id))}
 
         {{:ok, {:error, out}}, id}, {acc, cov, n, cloned} ->
           # Un wiki activé mais jamais créé n'existe pas côté git.
@@ -343,13 +365,18 @@ defmodule Sfumato.Checks.Emails do
     occurrences = Enum.sort_by(occurrences, &(&1.date || ""), :desc)
     repo_count = occurrences |> Enum.map(& &1.repo) |> Enum.uniq() |> length()
 
-    {mine, others} = Enum.split_with(occurrences, &same?(Repo.owner(&1.repo), login))
+    # Les tiens : dépôts à toi, ou d'orga où tu es admin (clonés).
+    {mine, others} =
+      Enum.split_with(occurrences, &(&1.managed or same?(Repo.owner(&1.repo), login)))
+
     {fixable, pr_only} = Enum.split_with(mine, &(&1.location == :history))
 
     breakdown =
       [
-        {length(fixable), "dans tes dépôts, wikis et gists (corrigeables avec la touche c)"},
-        {length(pr_only), "seulement dans des PR de tes dépôts (lecture seule : support GitHub)"},
+        {length(fixable),
+         "dans tes dépôts (ou d'orga où tu es admin), wikis et gists (corrigeables : touche c)"},
+        {length(pr_only),
+         "seulement dans des PR de ces dépôts (purgeables en recréant le dépôt : touche r)"},
         {length(others), "dans des dépôts d'autres personnes (à demander aux mainteneurs)"}
       ]
       |> Enum.reject(&(elem(&1, 0) == 0))
@@ -403,7 +430,8 @@ defmodule Sfumato.Checks.Emails do
       message: first_line(r.message),
       roles: roles,
       location: r.location,
-      private: Map.get(r, :private, false)
+      private: Map.get(r, :private, false),
+      managed: Map.get(r, :managed, false)
     }
   end
 

@@ -50,6 +50,9 @@ defmodule Sfumato.TUI.App do
        fix: nil,
        # Ce que le dernier scan a vérifié (écran Couverture).
        coverage: [],
+       # Dépôts d'orga où l'utilisateur est admin (clonés par le scan) :
+       # traités comme les siens.
+       managed: MapSet.new(),
        # Connexion GitHub : :unknown (vérification en cours), nil (aucun
        # jeton) ou %{source: :gh | :env, login: login | nil}.
        auth: :unknown,
@@ -406,7 +409,7 @@ defmodule Sfumato.TUI.App do
     if plan.repos == [] and skipped == [] do
       %{state | notice: {:error, "Aucun de tes dépôts n'est concerné : rien à recréer."}}
     else
-      # La liste reste vide le temps de vérifier quels dépôts sont publics.
+      # La liste reste vide le temps de vérifier les droits (admin) et la visibilité.
       fix = %{
         new_fix(:recreate, plan, login, id, plan.counts)
         | all_repos: [],
@@ -422,8 +425,8 @@ defmodule Sfumato.TUI.App do
 
   defp open_recreate(state), do: open_fix(state)
 
-  # Seuls les dépôts publics exposent leurs commits : un dépôt privé n'est
-  # pas proposé à la recréation.
+  # Droits admin requis (recréer = supprimer) ; la visibilité sert à marquer
+  # les dépôts privés, moins exposés.
   defp check_visibility(repos) do
     parent = self()
 
@@ -431,11 +434,15 @@ defmodule Sfumato.TUI.App do
       visibility =
         Map.new(repos, fn repo ->
           case Client.get("/repos/#{repo}") do
-            {:ok, %{"private" => true}} -> {repo, :private}
             # Recréer = supprimer : il faut être admin (dépôt d'une orga).
-            {:ok, %{"permissions" => %{"admin" => true}}} -> {repo, :public}
-            {:ok, %{"owner" => %{"login" => owner}}} -> {repo, {:not_admin, owner}}
-            _ -> {repo, :unknown}
+            {:ok, %{"permissions" => %{"admin" => true}} = info} ->
+              {repo, if(info["private"], do: :private, else: :public)}
+
+            {:ok, %{"owner" => %{"login" => owner}}} ->
+              {repo, {:not_admin, owner}}
+
+            _ ->
+              {repo, :unknown}
           end
         end)
 
@@ -464,6 +471,8 @@ defmodule Sfumato.TUI.App do
       visibility: nil,
       # Recréation : dépôts concernés mais non proposés, [{dépôt, raison}].
       skipped: [],
+      # Recréation : dépôts privés parmi ceux proposés.
+      private: MapSet.new(),
       backup_root: nil,
       status: %{},
       running: false
@@ -725,9 +734,6 @@ defmodule Sfumato.TUI.App do
     hidden =
       for repo <- fix.plan.repos, repo not in repos do
         case Map.get(visibility, repo) do
-          :private ->
-            {repo, "privé : ses commits ne sont pas visibles publiquement"}
-
           {:not_admin, owner} ->
             {repo, "pas admin : seul un admin de #{owner} peut le recréer (ou lui demander)"}
 
@@ -742,6 +748,7 @@ defmodule Sfumato.TUI.App do
         chosen: MapSet.new(repos),
         cursor: 0,
         visibility: length(hidden),
+        private: for(r <- repos, visibility[r] == :private, into: MapSet.new(), do: r),
         skipped: Enum.sort(hidden ++ fix.skipped)
     }
 
@@ -759,6 +766,7 @@ defmodule Sfumato.TUI.App do
          findings: findings,
          coverage: coverage,
          profile: profile,
+         managed: managed_repos(findings),
          selected: 0
      }}
   end
@@ -976,7 +984,7 @@ defmodule Sfumato.TUI.App do
   defp body_widgets(%{screen: :fix_select, fix: %{visibility: :checking}}, body) do
     [
       {%Paragraph{
-         text: "\n  Vérification des dépôts exposés (publics)…",
+         text: "\n  Vérification des droits et de la visibilité des dépôts…",
          style: %Style{fg: :yellow},
          block: block(" Dépôts à recréer ", :red)
        }, body}
@@ -997,12 +1005,13 @@ defmodule Sfumato.TUI.App do
       Enum.map(fix.all_repos, fn repo ->
         box = if MapSet.member?(fix.chosen, repo), do: "[x]", else: "[ ]"
         n = Map.get(fix.counts, repo, 0)
-        "#{box} #{repo} (#{n} commit#{if n > 1, do: "s"})"
+        tag = if MapSet.member?(fix.private, repo), do: " · privé (moins grave)", else: ""
+        "#{box} #{repo} (#{n} commit#{if n > 1, do: "s"})#{tag}"
       end)
 
     list =
       {%ListWidget{
-         items: if(items == [], do: ["(aucun dépôt public à recréer)"], else: items),
+         items: if(items == [], do: ["(aucun dépôt à recréer)"], else: items),
          selected: if(items == [], do: nil, else: fix.cursor),
          highlight_style: %Style{modifiers: [:bold, :reversed]},
          scroll_padding: 2,
@@ -1364,7 +1373,16 @@ defmodule Sfumato.TUI.App do
   defp report_hint(%{problems: problems, report_path: path}),
     do: " · #{length(problems)} problème(s), voir #{path}"
 
-  defp owned?(state, repo), do: Remediation.owned?(repo, target_login(state))
+  defp owned?(state, repo),
+    do: MapSet.member?(state.managed, repo) or Remediation.owned?(repo, target_login(state))
+
+  defp managed_repos(findings) do
+    for f <- findings,
+        occ <- f.occurrences,
+        Map.get(occ, :managed),
+        into: MapSet.new(),
+        do: occ.repo
+  end
 
   defp target_login(%{profile: %{"login" => login}}), do: login
   defp target_login(state), do: state.user

@@ -85,7 +85,7 @@ defmodule Sfumato.Remediation do
       for f <- mine,
           occ <- f.occurrences,
           Map.get(occ, :location, :history) == :history,
-          owned?(occ.repo, login),
+          Map.get(occ, :managed, false) or owned?(occ.repo, login),
           uniq: true,
           do: occ.repo
 
@@ -172,15 +172,15 @@ defmodule Sfumato.Remediation do
   end
 
   @doc """
-  Dépôts réellement exposés : publics. Un dépôt privé n'est visible que de
-  ses collaborateurs, le recréer n'apporte rien. `visibility` associe
-  chaque dépôt à `:public`, `:private` ou `:unknown` (introuvable, erreur) ;
-  seuls les publics sont gardés.
+  Dépôts recréables : ceux où l'utilisateur est admin, publics comme privés
+  (un privé est moins exposé, mais le deviendrait s'il était rendu public).
+  `visibility` associe chaque dépôt à `:public`, `:private`,
+  `{:not_admin, owner}` ou `:unknown` (introuvable, erreur).
   """
-  @spec exposed_repos([String.t()], %{String.t() => :public | :private | :unknown}) ::
+  @spec exposed_repos([String.t()], %{String.t() => term()}) ::
           [String.t()]
   def exposed_repos(repos, visibility),
-    do: Enum.filter(repos, &(Map.get(visibility, &1) == :public))
+    do: Enum.filter(repos, &(Map.get(visibility, &1) in [:public, :private]))
 
   # {emails à l'utilisateur, emails vus seulement comme committer}
   defp split_emails(findings) do
