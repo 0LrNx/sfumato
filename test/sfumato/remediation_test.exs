@@ -62,7 +62,7 @@ defmodule Sfumato.RemediationTest do
              %{emails: ["moi@example.com"], repos: ["Moi/b", "moi/a"]}
   end
 
-  test "le plan de recréation couvre PR, anciens commits et wikis de l'utilisateur" do
+  test "le plan de recréation couvre PR, anciens commits, wikis et dépôts d'orga" do
     occ = fn repo, sha, location ->
       %{
         repo: repo,
@@ -95,9 +95,11 @@ defmodule Sfumato.RemediationTest do
 
     assert Remediation.recreate_plan([emails, stale], "moi") == %{
              emails: ["moi@example.com", "ancien@example.com"],
-             repos: ["moi/a", "moi/b"],
-             old_shas: %{"moi/a" => ["1", "5"]},
-             counts: %{"moi/a" => 2, "moi/b" => 1}
+             # autre/c : peut-être une orga où l'utilisateur est admin ; le TUI
+             # vérifie les droits via l'API.
+             repos: ["autre/c", "moi/a", "moi/b"],
+             old_shas: %{"autre/c" => ["4"], "moi/a" => ["1", "5"]},
+             counts: %{"autre/c" => 1, "moi/a" => 2, "moi/b" => 1}
            }
   end
 
@@ -115,7 +117,6 @@ defmodule Sfumato.RemediationTest do
     ci = %{finding("ci@example.org", [:committer]) | occurrences: [occ.("moi/z", [:committer])]}
 
     assert [
-             {"autre/pr", "appartient à autre" <> _},
              {"moi/z", "ci@example.org n'y est que committer" <> _}
            ] = Remediation.recreate_skipped([mine, ci], "moi")
   end

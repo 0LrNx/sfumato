@@ -93,8 +93,9 @@ defmodule Sfumato.Remediation do
   end
 
   @doc """
-  Ce que la recréation va traiter : les dépôts de `login` où un email
-  exposé apparaît encore, sous quelque forme que ce soit (historique, PR,
+  Ce que la recréation va traiter : les dépôts (à `login` ou à une
+  organisation : les droits d'administration sont vérifiés via l'API par le TUI)
+  où un email exposé apparaît encore, sous quelque forme que ce soit (historique, PR,
   anciens commits, wiki : le wiki est recréé avec son dépôt), les emails à
   remplacer et, par dépôt, les SHA à vérifier introuvables après coup.
   Les gists ne sont pas concernés.
@@ -105,7 +106,7 @@ defmodule Sfumato.Remediation do
           old_shas: %{String.t() => [String.t()]},
           counts: %{String.t() => non_neg_integer()}
         }
-  def recreate_plan(findings, login) do
+  def recreate_plan(findings, _login) do
     {mine, _unsure} = split_emails(findings)
     stale = Enum.filter(findings, &(&1.check == :stale_commits and is_binary(&1.subject)))
 
@@ -113,7 +114,6 @@ defmodule Sfumato.Remediation do
       for f <- mine ++ stale,
           occ <- f.occurrences,
           Repo.kind(occ.repo) in [:repo, :wiki],
-          owned?(occ.repo, login),
           do: {String.replace_suffix(occ.repo, ".wiki", ""), occ}
 
     old_shas =
@@ -136,8 +136,9 @@ defmodule Sfumato.Remediation do
 
   @doc """
   Dépôts où un email exposé apparaît mais que `recreate_plan/2` écarte, avec
-  la raison : dépôt d'une autre personne, ou email vu seulement comme
-  committer (peut-être pas le tien). Les gists ne sont pas listés.
+  la raison : email vu seulement comme committer (peut-être pas le tien).
+  Les dépôts sans droits d'administration sont écartés par le TUI, qui les
+  connaît via l'API. Les gists ne sont pas listés.
   """
   @spec recreate_skipped([Finding.t()], String.t()) :: [{String.t(), String.t()}]
   def recreate_skipped(findings, login) do
@@ -152,7 +153,7 @@ defmodule Sfumato.Remediation do
         Repo.kind(occ.repo) in [:repo, :wiki],
         repo = String.replace_suffix(occ.repo, ".wiki", ""),
         not MapSet.member?(planned, String.downcase(repo)),
-        reason = skip_reason(repo, f, unsure, login),
+        reason = skip_reason(f, unsure),
         uniq: true do
       {repo, reason}
     end
@@ -160,11 +161,8 @@ defmodule Sfumato.Remediation do
     |> Enum.sort()
   end
 
-  defp skip_reason(repo, f, unsure, login) do
+  defp skip_reason(f, unsure) do
     cond do
-      not owned?(repo, login) ->
-        "appartient à #{Repo.owner(repo)} : seul son propriétaire peut le recréer"
-
       MapSet.member?(unsure, f.subject) ->
         "#{f.subject} n'y est que committer (pas forcément ton email)"
 

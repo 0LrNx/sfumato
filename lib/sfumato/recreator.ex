@@ -282,6 +282,7 @@ defmodule Sfumato.Recreator do
       |> issues_and_pulls(ctx, info, old, new)
       |> releases(ctx, old, repo)
       |> collaborators(ctx, info, old, repo)
+      |> teams(ctx, info, old, repo)
       |> push_wiki(ctx, repo, wiki)
       |> manual_todo(ctx, info, old)
 
@@ -623,6 +624,23 @@ defmodule Sfumato.Recreator do
     )
   end
 
+  # Dépôt d'organisation : les équipes perdraient leur accès au nouveau
+  # dépôt. Permissions de l'API : pull, triage, push, maintain, admin.
+  defp teams(r, ctx, %{"owner" => %{"type" => "Organization", "login" => org}}, old, repo) do
+    with_list(r, ctx, "/repos/#{old}/teams", [], "équipes", false, fn r, list ->
+      Enum.reduce(list, r, fn t, r ->
+        result =
+          ctx.api.put("/orgs/#{org}/teams/#{t["slug"]}/repos/#{repo}", %{
+            permission: t["permission"] || "pull"
+          })
+
+        count(r, result, :teams, "accès de l'équipe #{t["slug"]}", false)
+      end)
+    end)
+  end
+
+  defp teams(r, _ctx, _info, _old, _repo), do: r
+
   defp push_wiki(r, _ctx, _repo, nil), do: r
 
   defp push_wiki(r, _ctx, _repo, {:error, out}),
@@ -759,6 +777,7 @@ defmodule Sfumato.Recreator do
         "- releases : #{c[:releases] || 0} (fichiers : #{c[:assets] || 0})",
         "- labels : #{c[:labels] || 0}, milestones : #{c[:milestones] || 0}",
         "- collaborateurs réinvités : #{c[:collaborators] || 0}",
+        "- équipes réattribuées : #{c[:teams] || 0}",
         "- wiki : #{if c[:wiki], do: "oui", else: "non"}",
         "- anciens SHA vérifiés introuvables : #{c[:verified] || 0}",
         "",

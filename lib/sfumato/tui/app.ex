@@ -279,6 +279,11 @@ defmodule Sfumato.TUI.App do
        when screen in @nav_screens,
        do: {:noreply, open_recreate(state)}
 
+  # Relance le scan du même compte (ex. : après une correction).
+  defp on_key(screen, %Event.Key{code: "s"}, %{user: user} = state)
+       when screen in @nav_screens and is_binary(user),
+       do: launch_scan(state, user)
+
   # Résultats -> dépôts de la fuite sélectionnée
   defp on_key(:results, %Event.Key{code: "esc"}, state), do: {:noreply, %{state | screen: :home}}
 
@@ -426,8 +431,10 @@ defmodule Sfumato.TUI.App do
       visibility =
         Map.new(repos, fn repo ->
           case Client.get("/repos/#{repo}") do
-            {:ok, %{"private" => false}} -> {repo, :public}
             {:ok, %{"private" => true}} -> {repo, :private}
+            # Recréer = supprimer : il faut être admin (dépôt d'une orga).
+            {:ok, %{"permissions" => %{"admin" => true}}} -> {repo, :public}
+            {:ok, %{"owner" => %{"login" => owner}}} -> {repo, {:not_admin, owner}}
             _ -> {repo, :unknown}
           end
         end)
@@ -718,8 +725,14 @@ defmodule Sfumato.TUI.App do
     hidden =
       for repo <- fix.plan.repos, repo not in repos do
         case Map.get(visibility, repo) do
-          :private -> {repo, "privé : ses commits ne sont pas visibles publiquement"}
-          _ -> {repo, "introuvable via l'API (supprimé, renommé ou accès refusé)"}
+          :private ->
+            {repo, "privé : ses commits ne sont pas visibles publiquement"}
+
+          {:not_admin, owner} ->
+            {repo, "pas admin : seul un admin de #{owner} peut le recréer (ou lui demander)"}
+
+          _ ->
+            {repo, "introuvable via l'API (supprimé, renommé ou accès refusé)"}
         end
       end
 
@@ -795,10 +808,14 @@ defmodule Sfumato.TUI.App do
         {:noreply, %{state | error: "Pseudo GitHub invalide."}}
 
       true ->
-        parent = self()
-        {:ok, _} = Task.start(fn -> send(parent, {:scan_done, user, scan(user)}) end)
-        {:noreply, %{state | screen: :scanning, user: user, error: nil}}
+        launch_scan(state, user)
     end
+  end
+
+  defp launch_scan(state, user) do
+    parent = self()
+    {:ok, _} = Task.start(fn -> send(parent, {:scan_done, user, scan(user)}) end)
+    {:noreply, %{state | screen: :scanning, user: user, error: nil}}
   end
 
   # Le profil (id, login exact) sert à construire l'adresse noreply.
@@ -972,7 +989,7 @@ defmodule Sfumato.TUI.App do
 
     hidden =
       case fix.visibility do
-        n when is_integer(n) and n > 0 -> "· #{n} privé(s) ignoré(s) "
+        n when is_integer(n) and n > 0 -> "· #{n} écarté(s), voir en bas "
         _ -> ""
       end
 
@@ -1114,7 +1131,7 @@ defmodule Sfumato.TUI.App do
          au nom d'origine et avec les mêmes réglages, reçoit l'historique corrigé ;
       4. migration : issues (transférées avec leurs commentaires), PR (recréées
          si ouvertes, sinon archivées en issues fermées), releases et leurs
-         fichiers, labels, milestones, collaborateurs, wiki ;
+         fichiers, labels, milestones, collaborateurs, équipes, wiki ;
       5. suppression de l'ancien dépôt : ses anciens commits et ses PR ne sont
          plus servis par GitHub. Si la migration est incomplète, il est gardé
          en privé et rien n'est supprimé.
@@ -1123,8 +1140,23 @@ defmodule Sfumato.TUI.App do
       branches, Pages (liste dans le rapport). Un dépôt public avec des forks
       est refusé : les forks garderaient les anciens commits.
 
-      Droit delete_repo : #{scope_label(fix.scope)}
+    #{org_warning(fix)}  Droit delete_repo : #{scope_label(fix.scope)}
     """
+  end
+
+  # Dépôts d'organisation : d'autres personnes travaillent dessus.
+  defp org_warning(fix) do
+    case Enum.reject(fix.plan.repos, &Remediation.owned?(&1, fix.login)) do
+      [] ->
+        ""
+
+      repos ->
+        "  ATTENTION, dépôts d'organisation (#{Enum.join(repos, ", ")}) : préviens\n" <>
+          "  l'équipe. Leurs clones locaux et branches non poussées divergeront\n" <>
+          "  (à re-cloner), la CI et les intégrations de l'orga sont à revérifier.\n" <>
+          "  L'orga doit aussi autoriser ses membres à créer et supprimer des\n" <>
+          "  dépôts ; sinon l'ancien est gardé en privé, rien n'est perdu.\n\n"
+    end
   end
 
   defp scope_label(:checking), do: "vérification…"
@@ -1408,19 +1440,21 @@ defmodule Sfumato.TUI.App do
   defp footer_text(%{screen: :login, login: %{failed: s}}) when is_integer(s), do: "Esc retour"
   defp footer_text(%{screen: :login}), do: "o rouvrir le navigateur · Esc annuler"
   defp footer_text(%{screen: :scanning}), do: "Esc annuler"
-  defp footer_text(%{screen: :results, findings: []}), do: "Esc retour · q quitter"
+  defp footer_text(%{screen: :results, findings: []}), do: "s rescanner · Esc retour · q quitter"
 
   defp footer_text(%{screen: :results}),
     do:
-      "↑/↓ · Entrée dépôts · c corriger · r recréer · m mailmap · v couverture · Esc retour · q quitter"
+      "↑/↓ · Entrée dépôts · s rescanner · c corriger · r recréer · m mailmap · v couverture · Esc retour · q quitter"
 
   defp footer_text(%{screen: :coverage}), do: "Esc retour · q quitter"
 
   defp footer_text(%{screen: :repos}),
-    do: "↑/↓ · Entrée commits · c corriger · r recréer · m mailmap · Esc retour · q quitter"
+    do:
+      "↑/↓ · Entrée commits · s rescanner · c corriger · r recréer · m mailmap · Esc retour · q quitter"
 
   defp footer_text(%{screen: :commits}),
-    do: "↑/↓ · o navigateur · c corriger · r recréer · m mailmap · Esc retour · q quitter"
+    do:
+      "↑/↓ · o navigateur · s rescanner · c corriger · r recréer · m mailmap · Esc retour · q quitter"
 
   defp footer_text(%{screen: :fix_select}),
     do: "↑/↓ naviguer · Espace cocher · a tout (dé)cocher · Entrée continuer · Esc annuler"
