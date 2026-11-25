@@ -168,8 +168,26 @@ File.write!(Path.join(out, "logo.svg"), logo)
 {bx, by} = {250, 196}
 bridges = Art.ridges(bx, by, 15, 11.5, 64, 42)
 
+texts = [
+  {"banner.svg",
+   %{
+     label: "sfumato: erase your footprint on GitHub",
+     tagline: "Erase your footprint on GitHub.",
+     etym: "sfumato (it.): “vanished like smoke”, Leonardo da Vinci's technique",
+     term: "exposed emails · PRs · old commits"
+   }},
+  {"banner.fr.svg",
+   %{
+     label: "sfumato : efface ton empreinte sur GitHub",
+     tagline: "Efface ton empreinte sur GitHub.",
+     etym: "sfumato (it.) : « évanoui comme la fumée », la technique de Léonard de Vinci",
+     term: "emails exposés · PR · anciens commits"
+   }}
+]
+
+for {file, t} <- texts do
 banner = """
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 420" width="1280" height="420" role="img" aria-label="sfumato : efface ton empreinte sur GitHub">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 420" width="1280" height="420" role="img" aria-label="#{t.label}">
   <defs>
     <radialGradient id="bbg" cx="0.22" cy="0.45" r="0.95">
       <stop offset="0" stop-color="#2e2219"/>
@@ -219,16 +237,17 @@ banner = """
 
   <g font-family="Georgia, 'Iowan Old Style', 'Palatino Linotype', 'Book Antiqua', serif">
     <text x="520" y="214" font-size="132" font-style="italic" letter-spacing="2" fill="url(#word)" mask="url(#wmask)" filter="url(#textsmoke)">sfumato</text>
-    <text x="526" y="270" font-size="31" fill="#efe0c4" fill-opacity="0.9">Efface ton empreinte sur GitHub.</text>
-    <text x="526" y="96" font-size="17" font-style="italic" fill="#e2c08f" fill-opacity="0.55">sfumato (it.) : « évanoui comme la fumée », la technique de Léonard de Vinci</text>
+    <text x="526" y="270" font-size="31" fill="#efe0c4" fill-opacity="0.9">#{t.tagline}</text>
+    <text x="526" y="96" font-size="17" font-style="italic" fill="#e2c08f" fill-opacity="0.55">#{t.etym}</text>
   </g>
   <g font-family="ui-monospace, 'Cascadia Code', Consolas, 'SFMono-Regular', Menlo, monospace" font-size="17">
-    <text x="527" y="326" fill="#d7a35f" fill-opacity="0.9">❯ <tspan fill="#efe0c4" fill-opacity="0.75">emails exposés · PR · anciens commits</tspan>  →  <tspan fill="#f3dcb0">noreply</tspan></text>
+    <text x="527" y="326" fill="#d7a35f" fill-opacity="0.9">❯ <tspan fill="#efe0c4" fill-opacity="0.75">#{t.term}</tspan>  →  <tspan fill="#f3dcb0">noreply</tspan></text>
   </g>
   <line x1="526" y1="292" x2="980" y2="292" stroke="#e2c08f" stroke-opacity="0.18"/>
   <rect width="1280" height="420" filter="url(#grain)"/>
 </svg>
 """
 
-File.write!(Path.join(out, "banner.svg"), banner)
+File.write!(Path.join(out, file), banner)
+end
 IO.puts("ok")

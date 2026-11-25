@@ -1,110 +1,115 @@
 <p align="center">
-  <img src="assets/banner.svg" alt="sfumato : efface ton empreinte sur GitHub" width="100%">
+  <b>English</b> · <a href="README.fr.md">Français</a>
+</p>
+
+<p align="center">
+  <img src="assets/banner.svg" alt="sfumato: erase your footprint on GitHub" width="100%">
 </p>
 
 <p align="center">
   <img src="https://img.shields.io/badge/Elixir-1.20-4B275F?logo=elixir&logoColor=white" alt="Elixir 1.20">
-  <img src="https://img.shields.io/badge/interface-terminal-2d2119" alt="Interface terminal">
-  <img src="https://img.shields.io/badge/GitHub-REST%20%26%20GraphQL-181717?logo=github" alt="API GitHub">
+  <img src="https://img.shields.io/badge/interface-terminal-2d2119" alt="Terminal interface">
+  <img src="https://img.shields.io/badge/GitHub-REST%20%26%20GraphQL-181717?logo=github" alt="GitHub API">
 </p>
 
 <p align="center">
-  <b>Audit et nettoyage de ton empreinte GitHub, depuis le terminal.</b><br>
-  Retrouve les emails personnels laissés dans tes commits, puis les fait disparaître,<br>
-  historique, pull requests et anciens commits compris.
+  <b>Audit and clean up your GitHub footprint, from the terminal.</b><br>
+  Finds the personal email addresses left in your commits, then makes them disappear,<br>
+  history, pull requests and old commits included.
 </p>
 
 ---
 
-## Pourquoi
+## Why
 
-Chaque commit porte l'adresse email de son auteur. Un `git config user.email` oublié
-sur un ordinateur, et ton adresse personnelle ou professionnelle se retrouve, en clair,
-dans l'historique de tes dépôts publics. N'importe qui peut la lire, et des robots la
-récoltent pour le spam ou le phishing.
+Every commit carries its author's email address. One forgotten `git config user.email`
+on a laptop, and your personal or work address ends up, in plain text, in the history
+of your public repositories. Anyone can read it, and bots harvest it for spam and
+phishing.
 
-Activer « Keep my email addresses private » ne protège que les **prochains** commits.
-Les anciens restent. Réécrire l'historique ne suffit pas non plus : GitHub continue de
-servir les anciens commits dans les pull requests et par leur SHA.
+Turning on "Keep my email addresses private" only protects your **future** commits.
+The old ones stay. Rewriting history isn't enough either: GitHub keeps serving the old
+commits in pull requests and by their SHA.
 
-**sfumato** va jusqu'au bout : il trouve chaque occurrence, puis corrige ce qui peut
-l'être, dépôt par dépôt, avec une sauvegarde avant chaque modification.
+**sfumato** goes all the way: it finds every occurrence, then fixes what can be fixed,
+repository by repository, with a backup before every change.
 
-> *Sfumato*, de l'italien *fumo* (« fumée ») : la technique de Léonard de Vinci où les
-> contours s'estompent jusqu'à disparaître. C'est ce qu'on fait ici avec tes traces.
+> *Sfumato*, from the Italian *fumo* ("smoke"): Leonardo da Vinci's technique where
+> outlines soften until they vanish. That's what we do here with your traces.
 
-## Ce que sfumato trouve
+## What sfumato finds
 
-| Source | Ce qui est vérifié |
+| Source | What is checked |
 | --- | --- |
-| **Historique git complet** | Toutes les branches, tous les tags et les refs de PR de tes dépôts, de leurs wikis, de tes gists et des dépôts d'organisation où tu es admin. |
-| **Recherche GitHub** | Tes commits partout sur GitHub (`author:`, `committer:`), y compris dans les dépôts des autres, plus une recherche par adresse pour chaque email rattaché à ton compte. |
-| **Activité récente** | Les dépôts externes où tu as poussé récemment. |
-| **Compte** | L'email public du profil et les emails des clés GPG publiques. |
-| **Anciens commits** | Après une correction, les anciens SHA que GitHub sert encore. |
+| **Full git history** | Every branch, tag and PR ref of your repositories, their wikis, your gists, and the organization repositories where you are an admin. |
+| **GitHub search** | Your commits anywhere on GitHub (`author:`, `committer:`), including other people's repositories, plus a search for each email address linked to your account. |
+| **Recent activity** | External repositories you recently pushed to. |
+| **Account** | Your profile's public email and the emails in your public GPG keys. |
+| **Old commits** | After a fix, the old SHAs that GitHub still serves. |
 
-Chaque fuite est classée par gravité. Une adresse qui n'apparaît que dans des dépôts
-privés est marquée **moins grave** : seuls tes collaborateurs la voient, tant que le
-dépôt reste privé.
+Each leak is ranked by severity. An address that only appears in private repositories is
+flagged as **less severe**: only your collaborators can see it, as long as the repository
+stays private.
 
-## Ce que sfumato corrige
+## What sfumato fixes
 
 <table>
 <tr>
 <td width="50%" valign="top">
 
-### `c` Réécrire
+### `c` Rewrite
 
-Pour les dépôts que tu peux modifier :
+For repositories you can push to:
 
-1. sauvegarde complète (`clone --mirror`) ;
-2. réécriture des commits concernés vers ton adresse `noreply` GitHub ;
-3. push forcé des branches et des tags.
+1. full backup (`clone --mirror`);
+2. affected commits rewritten to your GitHub `noreply` address;
+3. force-push of branches and tags.
 
-Rapide, mais les PR et les anciens SHA gardent l'ancienne adresse.
+Fast, but pull requests and old SHAs keep the old address.
 
 </td>
 <td width="50%" valign="top">
 
-### `r` Recréer
+### `r` Recreate
 
-Pour effacer **vraiment** les traces :
+To **really** erase the traces:
 
-1. sauvegarde complète (dépôt, PR, wiki) ;
-2. l'ancien dépôt est renommé, un nouveau reçoit l'historique corrigé ;
-3. migration des issues, PR, releases, labels, milestones, collaborateurs, équipes et wiki ;
-4. suppression de l'ancien dépôt, puis vérification que les anciens SHA ont disparu.
+1. full backup (repository, PRs, wiki);
+2. the old repository is renamed, a new one receives the cleaned history;
+3. issues, PRs, releases, labels, milestones, collaborators, teams and wiki are migrated;
+4. the old repository is deleted, then sfumato checks that the old SHAs are gone.
 
 </td>
 </tr>
 </table>
 
-La touche `m` écrit aussi un **mailmap** pour `git filter-repo`, si tu préfères tout faire
-toi-même.
+The `m` key also writes a **mailmap** for `git filter-repo`, if you'd rather do it all
+yourself.
 
-## Garde-fous
+## Safeguards
 
-Réécrire ou supprimer un dépôt n'est pas anodin. sfumato est conçu pour ne rien perdre.
+Rewriting or deleting a repository is a big deal. sfumato is built so that nothing gets
+lost.
 
-- **Sauvegarde avant tout** dans `sfumato-backups/`, avec un manifeste qui permet de
-  vérifier plus tard que les anciens commits ont disparu.
-- **Confirmation explicite** : il faut taper ton pseudo pour lancer une correction.
-- **Retour arrière automatique** : si le nouveau dépôt ne peut pas être poussé, il est
-  supprimé et l'ancien reprend son nom.
-- **Rien n'est supprimé si la migration est incomplète** : l'ancien dépôt est passé en
-  privé et le rapport liste ce qui reste à faire.
-- **Refus quand c'est inutile** : un fork, ou un dépôt public qui a des forks, garderait
-  les anciens commits. sfumato le dit au lieu de faire semblant.
-- **Personne n'est notifié par erreur** : l'écran de confirmation dit qui recevra des
-  notifications (collaborateurs, watchers, issues ouvertes), et les `@mentions`
-  recopiées dans les PR archivées et les releases sont neutralisées.
-- **Rapport** en Markdown pour chaque dépôt recréé : chiffres de la migration, problèmes,
-  réglages à refaire à la main (webhooks, secrets, protections de branches, Pages).
+- **Backup first**, in `sfumato-backups/`, with a manifest used later to check that the
+  old commits are really gone.
+- **Explicit confirmation**: you have to type your username to start a fix.
+- **Automatic rollback**: if the new repository can't be pushed, it is deleted and the
+  old one gets its name back.
+- **Nothing is deleted if the migration is incomplete**: the old repository is made
+  private and the report lists what's left to do.
+- **Refuses when it wouldn't help**: a fork, or a public repository with forks, would
+  keep the old commits. sfumato says so instead of pretending.
+- **Nobody gets pinged by mistake**: the confirmation screen shows who will receive
+  notifications (collaborators, watchers, open issues), and `@mentions` copied into
+  archived PRs and releases are neutralized.
+- **Report** in Markdown for every recreated repository: migration counts, problems,
+  settings to redo by hand (webhooks, secrets, branch protection, Pages).
 
-## Démarrage
+## Getting started
 
-Prérequis : [Elixir](https://elixir-lang.org/install.html) 1.20 et `git`. La
-[CLI GitHub](https://cli.github.com/) (`gh`) est recommandée pour la connexion.
+Requirements: [Elixir](https://elixir-lang.org/install.html) 1.20 and `git`. The
+[GitHub CLI](https://cli.github.com/) (`gh`) is recommended for signing in.
 
 ```sh
 git clone https://github.com/0LrNx/sfumato.git
@@ -113,59 +118,60 @@ mix deps.get
 mix sfumato
 ```
 
-Saisis ton pseudo GitHub, puis appuie sur Entrée.
+Type your GitHub username, then press Enter.
 
-**Connexion.** Sans jeton, l'API limite à 60 requêtes par heure et seuls les dépôts
-publics sont visibles. Appuie sur `Tab` à l'accueil pour te connecter avec `gh`, ou
-définis `GITHUB_TOKEN`. La recréation demande en plus le droit `delete_repo`, que
-sfumato propose d'ajouter (`Tab` sur l'écran de confirmation) :
+> The interface is in French for now. The keys below work the same either way.
+
+**Signing in.** Without a token, the API is limited to 60 requests per hour and only
+public repositories are visible. Press `Tab` on the home screen to sign in with `gh`, or
+set `GITHUB_TOKEN`. Recreating also needs the `delete_repo` scope, which sfumato offers
+to add (`Tab` on the confirmation screen):
 
 ```sh
 gh auth refresh --hostname github.com --scopes delete_repo
 ```
 
-## Touches
+## Keys
 
-| Écran | Touches |
+| Screen | Keys |
 | --- | --- |
-| Accueil | `Entrée` scanner · `Tab` connexion GitHub · `Esc` quitter |
-| Résultats | `↑` `↓` naviguer · `Entrée` voir les dépôts puis les commits · `o` ouvrir un commit dans le navigateur · `v` couverture du scan |
-| Partout dans les résultats | `s` rescanner · `c` réécrire · `r` recréer · `m` mailmap · `Esc` retour · `q` quitter |
-| Choix des dépôts | `Espace` cocher · `a` tout cocher ou décocher · `Entrée` continuer |
-| Confirmation | `↑` `↓` faire défiler · taper ton pseudo puis `Entrée` |
+| Home | `Enter` scan · `Tab` sign in to GitHub · `Esc` quit |
+| Results | `↑` `↓` move · `Enter` show repositories, then commits · `o` open a commit in the browser · `v` scan coverage |
+| Anywhere in the results | `s` rescan · `c` rewrite · `r` recreate · `m` mailmap · `Esc` back · `q` quit |
+| Choosing repositories | `Space` toggle · `a` toggle all · `Enter` continue |
+| Confirmation | `↑` `↓` scroll · type your username, then `Enter` |
 
-## Fonctionnement
+## How it works
 
 ```mermaid
 flowchart LR
-    A[Scan] --> B[Historique git<br>branches, tags, PR]
-    A --> C[Recherche GitHub<br>commits, emails]
-    A --> D[Compte<br>profil, clés GPG]
-    A --> E[Sauvegardes<br>anciens SHA]
-    B & C & D & E --> F{Fuites<br>par gravité}
-    F -->|c| G[Réécriture<br>+ push forcé]
-    F -->|r| H[Recréation<br>+ migration]
+    A[Scan] --> B[Git history<br>branches, tags, PRs]
+    A --> C[GitHub search<br>commits, emails]
+    A --> D[Account<br>profile, GPG keys]
+    A --> E[Backups<br>old SHAs]
+    B & C & D & E --> F{Leaks<br>by severity}
+    F -->|c| G[Rewrite<br>+ force-push]
+    F -->|r| H[Recreate<br>+ migrate]
     F -->|m| I[Mailmap]
     G & H --> J[(sfumato-backups/)]
 ```
 
-Les sauvegardes servent aussi au scan suivant : sfumato y relit les anciens commits et
-demande à GitHub s'il les sert encore.
+Backups also feed the next scan: sfumato reads the old commits from them and asks GitHub
+whether it still serves them.
 
-## Limites
+## Limits
 
-- Un dépôt qui appartient à quelqu'un d'autre ne peut être recréé que par son
-  propriétaire. sfumato liste ces dépôts, avec la raison, dans « Non proposés ».
-- Les étoiles et les watchers ne sont pas transférables lors d'une recréation.
-- Les forks publics d'un dépôt gardent ses anciens commits. Il faut alors passer par le
-  formulaire « Remove sensitive data » du support GitHub, avec les SHA listés par
-  sfumato.
-- Les copies déjà faites (clones, archives, caches tiers) échappent à tout outil.
+- A repository owned by someone else can only be recreated by its owner. sfumato lists
+  those repositories, with the reason, under "Non proposés" (not offered).
+- Stars and watchers can't be transferred when recreating.
+- Public forks of a repository keep its old commits. In that case, use GitHub Support's
+  "Remove sensitive data" form, with the SHAs listed by sfumato.
+- Copies already made (clones, archives, third-party caches) are out of any tool's reach.
 
-## Données personnelles
+## Personal data
 
-Le mailmap (`mailmap-*.txt`) et les sauvegardes (`sfumato-backups/`) contiennent tes
-adresses email. Ils sont ignorés par git ; ne les partage pas.
+The mailmap (`mailmap-*.txt`) and the backups (`sfumato-backups/`) contain your email
+addresses. They are ignored by git; don't share them.
 
 ## Tests
 
@@ -173,10 +179,10 @@ adresses email. Ils sont ignorés par git ; ne les partage pas.
 mix test
 ```
 
-Les tests utilisent de vrais dépôts git locaux et une fausse API GitHub : aucun appel
-réseau, aucun dépôt réel modifié.
+The tests use real local git repositories and a fake GitHub API: no network calls, no
+real repository touched.
 
 <p align="center">
   <img src="assets/logo.svg" alt="" width="72"><br>
-  <sub><i>Ce qui s'estompe ne se voit plus.</i></sub>
+  <sub><i>What fades away can no longer be seen.</i></sub>
 </p>
